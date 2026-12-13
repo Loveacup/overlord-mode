@@ -109,9 +109,9 @@ Prefer ephemeral invocations when running property-based tests, microbenchmarks,
   ```
 - **TypeScript / JavaScript (`fast-check`)**:
   ```sh
-  npx --yes tsx@4.19.2 --test tests/*.property.test.ts
-  # Or run via the repository's existing test runner once fast-check is present:
-  npx --yes fast-check@3.23.2 --version
+  npm exec --yes --package=fast-check@3.23.2 --package=tsx@4.19.2 -- tsx --test tests/*.property.test.ts
+  # Or run via the repository's configured test runner when fast-check is already installed:
+  npm test
   ```
 - **Rust (`proptest` / `quickcheck`)**:
   ```sh

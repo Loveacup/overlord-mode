@@ -100,12 +100,12 @@ call-cli close <losing_task_id> --abandon --json
 
 ## 6. Heterogeneous Cold Red-Team Review (`cast review`)
 
-Always select a reviewer from a **different model vendor** than the author (`--me <author-member> --to <different-vendor-member>`) so correlated blind spots do not pass undetected:
+Always select an installed reviewer from a **different model vendor** than the author (`--me <author-member> --to <different-vendor-member>`, choosing from registered members reported by `call-cli guide --json` such as `claude`, `codex`, `antigravity`, `agy`, `kiro`, `omp`, `pi`, or `hermes`) so correlated blind spots do not pass undetected:
 
 ```sh
 call-cli cast review "../${REPO_NAME}-arena-a" @overlord-artifacts/audit-brief.md \
   --me codex \
-  --to gemini \
+  --to claude \
   --diff main \
   --json
 ```

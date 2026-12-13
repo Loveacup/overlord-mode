@@ -149,6 +149,7 @@ overlord-mode/
 ├── scripts/
 │   └── overlord_check.py                           # Python 3.10+ 纯标准库验证门禁工具
 └── tests/
+    ├── __init__.py                                 # 测试包标记文件
     └── test_overlord_check.py                      # 完整 unittest 单元测试套件
 ```
 

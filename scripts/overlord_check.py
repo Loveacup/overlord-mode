@@ -92,8 +92,30 @@ SOURCE_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 
-HASH_COMMENT_EXTS: frozenset[str] = frozenset({".py", ".rb", ".sh", ".zsh"})
+HASH_COMMENT_EXTS: frozenset[str] = frozenset({".py", ".rb", ".sh", ".zsh", ".pl", ".r"})
 SQL_LUA_EXTS: frozenset[str] = frozenset({".sql", ".lua"})
+C_LIKE_COMMENT_EXTS: frozenset[str] = frozenset(
+    {
+        ".js",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".rs",
+        ".go",
+        ".c",
+        ".h",
+        ".cpp",
+        ".hpp",
+        ".java",
+        ".kt",
+        ".swift",
+        ".scala",
+        ".cs",
+        ".zig",
+        ".css",
+    }
+)
+BACKTICK_STRING_EXTS: frozenset[str] = frozenset({".js", ".jsx", ".ts", ".tsx", ".go"})
 
 PROPERTY_MARKERS: tuple[str, ...] = (
     "@given",
@@ -400,6 +422,12 @@ def validate_snapshot(data: dict[str, Any], path: Path) -> dict[str, Any]:
         if not is_strict_int(val) or val < 0:
             raise ValidationError(
                 f"Snapshot '{path}' field '{field}' must be a non-negative integer"
+            )
+    if "counter" in data:
+        counter_val = data["counter"]
+        if not isinstance(counter_val, str) or not counter_val.strip():
+            raise ValidationError(
+                f"Snapshot '{path}' field 'counter' must be a non-empty string"
             )
     if "benchmark" not in data:
         raise ValidationError(f"Snapshot '{path}' missing required 'benchmark' field")
@@ -717,34 +745,156 @@ def handle_fuzz(raw_args: Sequence[str]) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _count_c_like_lines(lines: Sequence[str], single_prefix: str = "//") -> int:
-    count = 0
+def _consume_rust_char_literal(text: str, start: int) -> int | None:
+    """If text[start:] begins a valid Rust char literal, return index past closing quote; else None."""
+    n = len(text)
+    if start + 2 >= n or text[start] != "'":
+        return None
+    nxt = text[start + 1]
+    if nxt in ("'", "\n", "\r"):
+        return None
+    if nxt != "\\":
+        return start + 3 if text[start + 2] == "'" else None
+    # Escaped char literal such as '\'', '\\', '\n', '\x7f', '\u{10ffff}'
+    limit = min(n, start + 14)
+    j = start + 2
+    if j < limit and text[j] in ("'", "\\"):
+        return j + 2 if (j + 1 < limit and text[j + 1] == "'") else None
+    while j < limit and text[j] not in ("\n", "\r"):
+        if text[j] == "'":
+            return j + 1
+        j += 1
+    return None
+
+
+def _strip_c_like_comments(
+    text: str,
+    ext: str,
+    *,
+    single_prefix: str = "//",
+    support_block: bool = True,
+) -> list[str]:
+    """Strip line and multi-line block comments while preserving string literals and line count."""
+    if not text:
+        return []
+
+    is_rust = ext == ".rs"
+    allow_backtick = ext in BACKTICK_STRING_EXTS
+    raw_backtick = ext == ".go"
+
+    out_lines: list[str] = []
+    buf: list[str] = []
     in_block = False
-    for raw_line in lines:
-        i = 0
-        n = len(raw_line)
-        has_code = False
-        while i < n:
-            if in_block:
-                end_idx = raw_line.find("*/", i)
-                if end_idx == -1:
-                    i = n
-                else:
-                    in_block = False
-                    i = end_idx + 2
-            else:
-                if raw_line.startswith(single_prefix, i):
-                    break
-                if raw_line.startswith("/*", i):
-                    in_block = True
-                    i += 2
-                    continue
-                if not raw_line[i].isspace():
-                    has_code = True
+    quote_char: str | None = None
+
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+
+        if ch == "\r":
+            i += 1
+            continue
+
+        if in_block:
+            if ch == "\n":
+                out_lines.append("".join(buf))
+                buf = []
                 i += 1
-        if has_code:
-            count += 1
-    return count
+            elif text.startswith("*/", i):
+                in_block = False
+                buf.append(" ")
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if quote_char is not None:
+            if ch == "\n":
+                out_lines.append("".join(buf))
+                buf = []
+                if quote_char != "`" and not is_rust:
+                    quote_char = None
+                i += 1
+                continue
+            if ch == "\\" and not (quote_char == "`" and raw_backtick):
+                buf.append(ch)
+                if i + 1 < n and text[i + 1] not in ("\n", "\r"):
+                    buf.append(text[i + 1])
+                    i += 2
+                else:
+                    i += 1
+                continue
+            buf.append(ch)
+            if ch == quote_char:
+                quote_char = None
+            i += 1
+            continue
+
+        # Normal code state
+        if ch == "\n":
+            out_lines.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+
+        if single_prefix and text.startswith(single_prefix, i):
+            nl = text.find("\n", i + len(single_prefix))
+            if nl == -1:
+                i = n
+            else:
+                i = nl
+            continue
+
+        if support_block and text.startswith("/*", i):
+            in_block = True
+            i += 2
+            continue
+
+        if ch == '"':
+            quote_char = '"'
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch == "'":
+            if is_rust:
+                end_char_lit = _consume_rust_char_literal(text, i)
+                if end_char_lit is not None:
+                    buf.append(text[i:end_char_lit])
+                    i = end_char_lit
+                else:
+                    buf.append(ch)
+                    i += 1
+            else:
+                quote_char = "'"
+                buf.append(ch)
+                i += 1
+            continue
+
+        if ch == "`" and allow_backtick:
+            quote_char = "`"
+            buf.append(ch)
+            i += 1
+            continue
+
+        buf.append(ch)
+        i += 1
+
+    if buf or text.endswith("\n") is False:
+        out_lines.append("".join(buf))
+    return out_lines
+
+
+def _count_c_like_lines(text: str, ext: str, single_prefix: str = "//") -> int:
+    support_block = ext != ".lua"
+    stripped_lines = _strip_c_like_comments(
+        text,
+        ext,
+        single_prefix=single_prefix,
+        support_block=support_block,
+    )
+    return sum(1 for ln in stripped_lines if ln.strip())
 
 
 def _count_html_lines(lines: Sequence[str]) -> int:
@@ -782,14 +932,13 @@ def count_file_code_lines(file_path: Path) -> int:
         text = file_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return 0
-    lines = text.splitlines()
     if ext in HASH_COMMENT_EXTS:
-        return sum(1 for ln in lines if (s := ln.strip()) and not s.startswith("#"))
+        return sum(1 for ln in text.splitlines() if (s := ln.strip()) and not s.startswith("#"))
     if ext == ".html":
-        return _count_html_lines(lines)
+        return _count_html_lines(text.splitlines())
     if ext in SQL_LUA_EXTS:
-        return _count_c_like_lines(lines, single_prefix="--")
-    return _count_c_like_lines(lines, single_prefix="//")
+        return _count_c_like_lines(text, ext, single_prefix="--")
+    return _count_c_like_lines(text, ext, single_prefix="//")
 
 
 def count_code_python(root_path: Path) -> tuple[int, int]:
@@ -1026,6 +1175,18 @@ def handle_subtract(raw_args: Sequence[str]) -> int:
     before_snap = validate_snapshot(load_json_object(before_path, "Before snapshot"), before_path)
     after_snap = validate_snapshot(load_json_object(after_path, "After snapshot"), after_path)
 
+    before_counter = before_snap.get("counter")
+    after_counter = after_snap.get("counter")
+    if (
+        before_counter is not None
+        and after_counter is not None
+        and before_counter != after_counter
+    ):
+        raise ValidationError(
+            f"Snapshot counter mismatch: --before used '{before_counter}' "
+            f"but --after used '{after_counter}'"
+        )
+
     reasons: list[str] = []
 
     # 1. Optional empirical test gate
@@ -1053,9 +1214,14 @@ def handle_subtract(raw_args: Sequence[str]) -> int:
     if after_loc > before_loc:
         loc_passed = False
         reasons.append(f"Code lines increased from {before_loc} to {after_loc} (+{delta_loc})")
-        reduction_pct_float = float(
-            (Decimal(before_loc - after_loc) * Decimal(100)) / Decimal(before_loc)
-        ) if before_loc > 0 else 0.0
+        reduction_pct_float = (
+            round(
+                float((Decimal(before_loc - after_loc) * Decimal(100)) / Decimal(before_loc)),
+                4,
+            )
+            if before_loc > 0
+            else 0.0
+        )
     elif before_loc == 0:
         reduction_pct_float = 0.0
         loc_passed = (after_loc == 0) and (min_red_dec == Decimal(0))
@@ -1140,9 +1306,76 @@ def handle_subtract(raw_args: Sequence[str]) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _glob_static_prefix(root_path: Path, normalized_glob: str) -> Path:
+    """Return the deepest non-wildcard directory prefix under root_path for a relative glob."""
+    prefix = root_path
+    for part in Path(normalized_glob).parts:
+        if any(ch in part for ch in ("*", "?", "[")):
+            break
+        candidate = prefix / part
+        if candidate.exists() and candidate.is_dir():
+            if part in EXCLUDED_DIRS:
+                return prefix
+            prefix = candidate
+        else:
+            break
+    return prefix
+
+
+def _verify_no_escaping_symlinks_in_recursive_prefix(
+    root_path: Path,
+    root_resolved: Path,
+    normalized_glob: str,
+) -> None:
+    """When '**' is used, ensure symlinked directories under the glob prefix stay within --root."""
+    if "**" not in Path(normalized_glob).parts:
+        return
+    start_dir = _glob_static_prefix(root_path, normalized_glob)
+    if start_dir.is_symlink():
+        resolved_start = start_dir.resolve()
+        if not resolved_start.is_relative_to(root_resolved):
+            raise ValidationError(
+                f"Symlink directory '{start_dir}' resolves outside --root '{root_path}'"
+            )
+    for dirpath, dirnames, _ in os.walk(start_dir, topdown=True, followlinks=False):
+        base = Path(dirpath)
+        kept: list[str] = []
+        for d in sorted(dirnames):
+            if d in EXCLUDED_DIRS:
+                continue
+            sub = base / d
+            if sub.is_symlink():
+                try:
+                    sub_resolved = sub.resolve()
+                except OSError as exc:
+                    raise ValidationError(f"Cannot resolve symlink directory '{sub}': {exc}") from exc
+                if not sub_resolved.is_relative_to(root_resolved):
+                    raise ValidationError(
+                        f"Symlink directory '{sub}' resolves outside --root '{root_path}' ('{sub_resolved}')"
+                    )
+            else:
+                kept.append(d)
+        dirnames[:] = kept
+
+
 def _scan_property_markers(root_path: Path, tests_glob: str) -> tuple[int, list[str]]:
     if not tests_glob or not tests_glob.strip():
         raise ValidationError("--tests-glob cannot be empty")
+    normalized_glob = tests_glob.replace("\\", "/")
+    if Path(tests_glob).is_absolute() or normalized_glob.startswith("/"):
+        raise ValidationError(f"--tests-glob must be a relative pattern under --root: '{tests_glob}'")
+    if ".." in Path(normalized_glob).parts:
+        raise ValidationError(
+            f"--tests-glob must not contain parent traversal ('..'): '{tests_glob}'"
+        )
+
+    try:
+        root_resolved = root_path.resolve()
+    except OSError as exc:
+        raise ValidationError(f"Cannot resolve --root '{root_path}': {exc}") from exc
+
+    _verify_no_escaping_symlinks_in_recursive_prefix(root_path, root_resolved, normalized_glob)
+
     try:
         candidates = list(root_path.glob(tests_glob))
     except (ValueError, NotImplementedError, OSError) as exc:
@@ -1151,32 +1384,61 @@ def _scan_property_markers(root_path: Path, tests_glob: str) -> tuple[int, list[
     seen_paths: set[Path] = set()
     matched_files: list[Path] = []
     for cand in sorted(candidates):
-        if cand.is_symlink() or not cand.is_file():
+        rel_lexical = cand.relative_to(root_path)
+        if any(part in EXCLUDED_DIRS for part in rel_lexical.parts):
             continue
         try:
-            rel_parts = cand.relative_to(root_path).parts
-        except ValueError:
-            rel_parts = cand.parts
-        if any(part in EXCLUDED_DIRS for part in rel_parts[:-1]):
+            cand_resolved = cand.resolve()
+        except OSError as exc:
+            raise ValidationError(f"Cannot resolve matched test path '{cand}': {exc}") from exc
+        if not cand_resolved.is_relative_to(root_resolved):
+            raise ValidationError(
+                f"Matched path '{cand}' resolves outside --root '{root_path}' ('{cand_resolved}')"
+            )
+        rel_resolved = cand_resolved.relative_to(root_resolved)
+        if any(part in EXCLUDED_DIRS for part in rel_resolved.parts):
             continue
-        resolved = cand.resolve()
-        if resolved not in seen_paths:
-            seen_paths.add(resolved)
+        if not cand_resolved.is_file():
+            continue
+        if cand_resolved not in seen_paths:
+            seen_paths.add(cand_resolved)
             matched_files.append(cand)
 
     marker_count = 0
     files_with_markers: list[str] = []
     for fpath in matched_files:
+        ext = fpath.suffix.lower()
         text = fpath.read_text(encoding="utf-8", errors="replace")
+
+        if ext in HASH_COMMENT_EXTS:
+            scannable_lines = [
+                s
+                for ln in text.splitlines()
+                if (s := ln.strip()) and not s.startswith("#") and not s.startswith("//")
+            ]
+        elif ext in C_LIKE_COMMENT_EXTS:
+            scannable_lines = [
+                s
+                for ln in _strip_c_like_comments(text, ext, single_prefix="//", support_block=True)
+                if (s := ln.strip())
+            ]
+        elif ext in SQL_LUA_EXTS:
+            scannable_lines = [
+                s
+                for ln in _strip_c_like_comments(
+                    text, ext, single_prefix="--", support_block=(ext == ".sql")
+                )
+                if (s := ln.strip())
+            ]
+        else:
+            scannable_lines = [
+                s
+                for ln in _strip_c_like_comments(text, ext, single_prefix="//", support_block=True)
+                if (s := ln.strip()) and (s.startswith("#[") or not s.startswith("#"))
+            ]
+
         file_hits = 0
-        for raw_line in text.splitlines():
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            if stripped.startswith("#") or stripped.startswith("//"):
-                continue
-            if stripped.startswith("/*") and stripped.endswith("*/"):
-                continue
+        for stripped in scannable_lines:
             for marker in PROPERTY_MARKERS:
                 if marker in stripped:
                     file_hits += stripped.count(marker)

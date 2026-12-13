@@ -879,5 +879,294 @@ class TestLiveCliAndAdditionalBoundaries(unittest.TestCase):
             self.assertEqual(rc, 2)
 
 
+class TestRedTeamFixRegressions(unittest.TestCase):
+    def test_rust_attribute_markers_lifetimes_and_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            manifest = tdir / "clean.json"
+            manifest.write_text(json.dumps({"schema_version": 1, "failures": []}), encoding="utf-8")
+
+            # 1. Real #[proptest] and #[quickcheck] detected while // and /* */ comments ignored
+            rs_dir = tdir / "rs_attrs"
+            rs_dir.mkdir()
+            (rs_dir / "props.rs").write_text(
+                "// #[proptest]\n"
+                "/* #[quickcheck] */\n"
+                "#[proptest]\n"
+                "fn prop_one(x: u32) {}\n"
+                "#[quickcheck]\n"
+                "fn prop_two(y: i32) -> bool { true }\n",
+                encoding="utf-8",
+            )
+            rc, out, err = run_cli(
+                "ratchet",
+                "--manifest",
+                str(manifest),
+                "--root",
+                str(rs_dir),
+                "--tests-glob",
+                "*.rs",
+                "--min-property-tests",
+                "2",
+                "--json",
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["property_markers_found"], 2)
+
+            # 2. Commented-out Rust attributes only -> 0 markers -> exit 1
+            rs_comment_only = tdir / "rs_comments"
+            rs_comment_only.mkdir()
+            (rs_comment_only / "only_comments.rs").write_text(
+                "// #[proptest]\n/*\n * #[quickcheck]\n */\nfn plain() {}\n",
+                encoding="utf-8",
+            )
+            rc, out, _ = run_cli(
+                "ratchet",
+                "--manifest",
+                str(manifest),
+                "--root",
+                str(rs_comment_only),
+                "--tests-glob",
+                "*.rs",
+                "--json",
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(json.loads(out)["property_markers_found"], 0)
+
+            # 3. Rust lifetimes ('a, &'static str) must NOT swallow comments or markers
+            rs_lifetime = tdir / "rs_lifetime"
+            rs_lifetime.mkdir()
+            (rs_lifetime / "lifetimes.rs").write_text(
+                "fn helper<'a>(x: &'a str, y: &'static str) -> &'a str {\n"
+                "    let quote_char = '\\'';\n"
+                "    let slash_char = '/';\n"
+                "    let _ = (y, quote_char, slash_char);\n"
+                "    x\n"
+                "}\n"
+                "/*\n"
+                "#[quickcheck]\n"
+                "fn commented_out(x: u8) -> bool { true }\n"
+                "*/\n"
+                "#[proptest]\n"
+                "fn active_prop(s: String) {}\n",
+                encoding="utf-8",
+            )
+            rc, out, err = run_cli(
+                "ratchet",
+                "--manifest",
+                str(manifest),
+                "--root",
+                str(rs_lifetime),
+                "--tests-glob",
+                "*.rs",
+                "--min-property-tests",
+                "1",
+                "--json",
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["property_markers_found"], 1)
+
+    def test_multiline_block_comment_stripping_in_js_ts_ratchet(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            manifest = tdir / "clean.json"
+            manifest.write_text(json.dumps({"schema_version": 1, "failures": []}), encoding="utf-8")
+
+            # Multi-line /* ... fc.assert(...) ... */ must yield 0 markers -> exit 1
+            commented_dir = tdir / "commented_ts"
+            commented_dir.mkdir()
+            (commented_dir / "fake.test.ts").write_text(
+                "/*\n * Temporarily disabled:\n * fc.assert(fc.property(fc.integer(), x => x === x));\n */\n"
+                "const ok = true;\n",
+                encoding="utf-8",
+            )
+            rc, out, _ = run_cli(
+                "ratchet",
+                "--manifest",
+                str(manifest),
+                "--root",
+                str(commented_dir),
+                "--tests-glob",
+                "*.ts",
+                "--json",
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(json.loads(out)["property_markers_found"], 0)
+
+            # Real fc.assert(...) after a multi-line block comment must match -> exit 0
+            real_dir = tdir / "real_ts"
+            real_dir.mkdir()
+            (real_dir / "real.test.ts").write_text(
+                "/*\n * Header comment with \"quotes\" and 'apostrophes'\n */\n"
+                "const banner = \"/* not a comment */\";\n"
+                "fc.assert(fc.property(fc.integer(), n => n + 0 === n));\n",
+                encoding="utf-8",
+            )
+            rc, out, err = run_cli(
+                "ratchet",
+                "--manifest",
+                str(manifest),
+                "--root",
+                str(real_dir),
+                "--tests-glob",
+                "*.ts",
+                "--json",
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["property_markers_found"], 1)
+
+    def test_ratchet_glob_traversal_and_escaping_symlink_fail_closed_exit_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside = base / "outside"
+            outside.mkdir()
+            outside_prop = outside / "test_outside.py"
+            outside_prop.write_text("@given(x=1)\ndef test_ext(x): pass\n", encoding="utf-8")
+
+            root = base / "repo"
+            (root / "tests").mkdir(parents=True)
+            manifest = base / "clean.json"
+            manifest.write_text(json.dumps({"schema_version": 1, "failures": []}), encoding="utf-8")
+
+            # 1. Parent traversal '../*.py' -> exit 2
+            rc, _, _ = run_cli(
+                "ratchet",
+                "--manifest",
+                str(manifest),
+                "--root",
+                str(root),
+                "--tests-glob",
+                "../outside/*.py",
+            )
+            self.assertEqual(rc, 2)
+
+            # 2. Direct file symlink inside --root pointing outside --root -> exit 2
+            link_file = root / "tests" / "test_escape.py"
+            link_file.symlink_to(outside_prop)
+            rc, _, _ = run_cli(
+                "ratchet",
+                "--manifest",
+                str(manifest),
+                "--root",
+                str(root),
+                "--tests-glob",
+                "tests/*.py",
+            )
+            self.assertEqual(rc, 2)
+            link_file.unlink()
+
+            # 3. Directory symlink inside --root pointing outside --root -> exit 2
+            link_dir = root / "tests" / "escaped_dir"
+            link_dir.symlink_to(outside)
+            rc, _, _ = run_cli(
+                "ratchet",
+                "--manifest",
+                str(manifest),
+                "--root",
+                str(root),
+                "--tests-glob",
+                "tests/**/*.py",
+            )
+            self.assertEqual(rc, 2)
+
+    def test_subtract_counter_mismatch_and_string_literal_comment_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+
+            # 1. Cross-counter mismatch (tokei vs python) must fail closed with exit 2
+            snap_tokei = tdir / "before_tokei.json"
+            snap_python = tdir / "after_python.json"
+            snap_tokei.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "root": ".",
+                        "counter": "tokei",
+                        "files": 3,
+                        "code_lines": 100,
+                        "benchmark": None,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            snap_python.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "root": ".",
+                        "counter": "python",
+                        "files": 3,
+                        "code_lines": 95,
+                        "benchmark": None,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc, _, err = run_cli(
+                "subtract",
+                "--before",
+                str(snap_tokei),
+                "--after",
+                str(snap_python),
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("counter mismatch", err.lower())
+
+            # Blank counter string must also fail closed with exit 2
+            bad_counter = tdir / "bad_counter.json"
+            bad_counter.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "counter": "   ",
+                        "files": 1,
+                        "code_lines": 10,
+                        "benchmark": None,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc, _, _ = run_cli("subtract", "--before", str(bad_counter), "--after", str(snap_python))
+            self.assertEqual(rc, 2)
+
+            # 2. snapshot --no-tokei must not let "https://..." or "/*" inside strings swallow lines
+            js_proj = tdir / "js_proj"
+            js_proj.mkdir()
+            (js_proj / "strings.js").write_text(
+                'const url = "https://example.com";\n'
+                'const glob = "/*";\n'
+                "const next = 1;\n",
+                encoding="utf-8",
+            )
+            out_snap = tdir / "js_snap.json"
+            rc, _, err = run_cli(
+                "snapshot",
+                "--root",
+                str(js_proj),
+                "--out",
+                str(out_snap),
+                "--no-tokei",
+            )
+            self.assertEqual(rc, 0, err)
+            snap_data = json.loads(out_snap.read_text(encoding="utf-8"))
+            self.assertEqual(snap_data["files"], 1)
+            self.assertEqual(snap_data["code_lines"], 3)
+
+            # 3. Nit 1: reduction_pct rounded to 4 decimals when after_loc > before_loc (3 -> 4 = -33.3333)
+            b3 = tdir / "b3.json"
+            a4 = tdir / "a4.json"
+            b3.write_text(
+                json.dumps({"schema_version": 1, "counter": "python", "files": 1, "code_lines": 3, "benchmark": None}),
+                encoding="utf-8",
+            )
+            a4.write_text(
+                json.dumps({"schema_version": 1, "counter": "python", "files": 1, "code_lines": 4, "benchmark": None}),
+                encoding="utf-8",
+            )
+            rc, out, _ = run_cli("subtract", "--before", str(b3), "--after", str(a4), "--json")
+            self.assertEqual(rc, 1)
+            self.assertEqual(json.loads(out)["reduction_pct"], -33.3333)
+
+
 if __name__ == "__main__":
     unittest.main()

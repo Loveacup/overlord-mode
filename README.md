@@ -149,6 +149,7 @@ overlord-mode/
 ├── scripts/
 │   └── overlord_check.py                           # Python 3.10+ stdlib verification CLI
 └── tests/
+    ├── __init__.py                                 # Test package marker
     └── test_overlord_check.py                      # Comprehensive unittest verification suite
 ```
 
