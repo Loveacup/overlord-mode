@@ -483,8 +483,8 @@ def build_parser() -> _FailClosedParser:
     parser.add_argument(
         "--scope",
         choices=("global", "project"),
-        default="global",
-        help="Installation scope (default: global).",
+        default=None,
+        help="Installation scope (default: global, or project when --project is provided).",
     )
     parser.add_argument(
         "--project",
@@ -558,12 +558,22 @@ def main(
         ns = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
         source_repo = _source_repo_root()
 
+        if ns.scope == "global" and ns.project is not None:
+            raise SetupError("--scope global cannot be combined with --project")
+
+        if ns.scope is not None:
+            scope = ns.scope
+        elif ns.project is not None:
+            scope = "project"
+        else:
+            scope = "global"
+
         project_dir: Path | None = None
         if ns.project is not None:
             project_dir = Path(ns.project)
             if not project_dir.exists() or not project_dir.is_dir():
                 raise SetupError(f"--project must be an existing directory: {project_dir}")
-        elif ns.scope == "project":
+        elif scope == "project":
             project_dir = Path.cwd()
             if not project_dir.exists() or not project_dir.is_dir():
                 raise SetupError(f"Current working directory is not accessible: {project_dir}")
@@ -603,7 +613,6 @@ def main(
             ]
         )
 
-        scope = ns.scope
         mode = ns.mode
         install_bin = ns.install_bin
         selected_agents: list[str] = []
@@ -828,8 +837,10 @@ def main(
                 already_same = False
                 if bstate == "managed":
                     try:
-                        already_same = wpath.read_text(encoding="utf-8") == bin_plan["wrapper_content"]
-                    except OSError:
+                        already_same = (
+                            wpath.read_bytes().decode("utf-8") == bin_plan["wrapper_content"]
+                        )
+                    except (OSError, UnicodeDecodeError):
                         already_same = False
                 if already_same:
                     bin_record["action"] = "unchanged"

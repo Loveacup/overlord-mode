@@ -549,6 +549,157 @@ class TestBinWrapperAndProtectedPaths(unittest.TestCase):
             self.assertIn("cancelled", out_tty.lower())
             self.assertFalse((home / ".agents" / "skills" / "overlord-mode").exists())
 
+    def test_case_insensitive_omp_and_system_guards_never_stat_omp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            env = {"HOME": str(home), "USERPROFILE": str(home), "PATH": ""}
+
+            orig_resolve = Path.resolve
+            orig_stat = Path.stat
+            touched_omp: list[str] = []
+
+            def spy_resolve(self_path: Path, *args: object, **kwargs: object) -> Path:
+                if any(p.lower() == ".omp" for p in self_path.parts):
+                    touched_omp.append(f"resolve:{self_path}")
+                return orig_resolve(self_path, *args, **kwargs)  # type: ignore[arg-type]
+
+            def spy_stat(self_path: Path, *args: object, **kwargs: object) -> os.stat_result:
+                if any(p.lower() == ".omp" for p in self_path.parts):
+                    touched_omp.append(f"stat:{self_path}")
+                return orig_stat(self_path, *args, **kwargs)  # type: ignore[arg-type]
+
+            # 1. Absent ~/.omp: ~/.OMP/skills rejected fail-closed on darwin/nt without stat/resolve
+            with (
+                mock.patch.object(cli_registry.sys, "platform", "darwin"),
+                mock.patch.object(Path, "resolve", spy_resolve),
+                mock.patch.object(Path, "stat", spy_stat),
+            ):
+                rc1, _, _ = run_setup(
+                    "--target-dir",
+                    str(home / ".OMP" / "skills"),
+                    "--force",
+                    "--yes",
+                    env=env,
+                    home=home,
+                )
+            self.assertEqual(rc1, 2)
+            self.assertEqual(touched_omp, [], f"Guard must never stat/resolve .omp: {touched_omp}")
+
+            # 2. Existing ~/.omp: ~/.OMP/skills still rejected BEFORE any stat/resolve on .omp
+            (home / ".omp" / "skills").mkdir(parents=True)
+            with (
+                mock.patch.object(cli_registry.sys, "platform", "darwin"),
+                mock.patch.object(Path, "resolve", spy_resolve),
+                mock.patch.object(Path, "stat", spy_stat),
+            ):
+                rc2, _, _ = run_setup(
+                    "--target-dir",
+                    str(home / ".OMP" / "skills"),
+                    "--force",
+                    "--yes",
+                    env=env,
+                    home=home,
+                )
+            self.assertEqual(rc2, 2)
+            self.assertEqual(touched_omp, [], f"Guard must never stat/resolve .omp: {touched_omp}")
+
+            # 3. Uppercase .SYSTEM inside DSH skills rejected fail-closed exit 2
+            rc3, _, _ = run_setup(
+                "--target-dir",
+                str(home / ".dsh" / "skills" / ".SYSTEM"),
+                "--force",
+                "--yes",
+                env=env,
+                home=home,
+            )
+            self.assertEqual(rc3, 2)
+
+    def test_windows_cmd_wrapper_rerun_idempotency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            win_bin = Path(tmp) / "winbin"
+            env = {"HOME": str(home), "USERPROFILE": str(home), "PATH": ""}
+
+            rc1, out1, err1 = run_setup(
+                "--install-bin",
+                str(win_bin),
+                "--yes",
+                "--json",
+                env=env,
+                home=home,
+                platform_name="nt",
+            )
+            self.assertEqual(rc1, 0, err1)
+            self.assertEqual(json.loads(out1)["bin_action"]["action"], "installed")
+
+            rc2, out2, err2 = run_setup(
+                "--install-bin",
+                str(win_bin),
+                "--yes",
+                "--json",
+                env=env,
+                home=home,
+                platform_name="nt",
+            )
+            self.assertEqual(rc2, 0, err2)
+            self.assertEqual(json.loads(out2)["bin_action"]["action"], "unchanged")
+
+            rc3, out3, err3 = run_setup(
+                "--install-bin",
+                str(win_bin),
+                "--dry-run",
+                "--json",
+                env=env,
+                home=home,
+                platform_name="nt",
+            )
+            self.assertEqual(rc3, 0, err3)
+            self.assertEqual(json.loads(out3)["bin_action"]["action"], "unchanged")
+
+    def test_project_flag_infers_project_scope_and_rejects_explicit_global_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            proj = Path(tmp) / "proj"
+            home.mkdir()
+            proj.mkdir()
+            env = {"HOME": str(home), "USERPROFILE": str(home), "PATH": ""}
+
+            # Omitting --scope while passing --project infers scope="project"
+            rc1, out1, err1 = run_setup(
+                "--agents",
+                "dsh",
+                "--project",
+                str(proj),
+                "--mode",
+                "copy",
+                "--yes",
+                "--json",
+                env=env,
+                home=home,
+            )
+            self.assertEqual(rc1, 0, err1)
+            data1 = json.loads(out1)
+            self.assertEqual(data1["scope"], "project")
+            self.assertTrue((proj / ".dsh" / "skills" / "overlord-mode" / "SKILL.md").is_file())
+            self.assertFalse((home / ".dsh" / "skills" / "overlord-mode").exists())
+
+            # Explicitly passing --scope global alongside --project fails closed with exit 2
+            rc2, _, err2 = run_setup(
+                "--agents",
+                "dsh",
+                "--scope",
+                "global",
+                "--project",
+                str(proj),
+                "--yes",
+                env=env,
+                home=home,
+            )
+            self.assertEqual(rc2, 2)
+            self.assertIn("--scope global", err2)
+
 
 if __name__ == "__main__":
     unittest.main()

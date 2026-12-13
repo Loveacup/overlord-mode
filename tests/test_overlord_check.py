@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import sys
@@ -173,12 +174,20 @@ class TestAstAndShellSafety(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             spaced_dir = Path(tmp) / "folder with spaces"
             spaced_dir.mkdir()
-            exec_file = spaced_dir / "run check.py"
-            exec_file.write_text(
-                f"#!{sys.executable}\nimport sys\nsys.exit(0)\n",
-                encoding="utf-8",
-            )
-            exec_file.chmod(exec_file.stat().st_mode | stat.S_IXUSR)
+            if os.name == "nt":
+                exec_file = spaced_dir / "run check.cmd"
+                exec_file.write_bytes(b"@echo off\r\nexit /b 0\r\n")
+                self.assertEqual(
+                    overlord_check.normalize_command([str(exec_file)]),
+                    [str(exec_file)],
+                )
+            else:
+                exec_file = spaced_dir / "run check.py"
+                exec_file.write_text(
+                    f"#!{sys.executable}\nimport sys\nsys.exit(0)\n",
+                    encoding="utf-8",
+                )
+                exec_file.chmod(exec_file.stat().st_mode | stat.S_IXUSR)
 
             rc, _, err = run_cli("fuzz", "--seeds", "1", "--", str(exec_file))
             self.assertEqual(rc, 0, err)
@@ -243,13 +252,15 @@ class TestFuzzSubcommand(unittest.TestCase):
                 encoding="utf-8",
             )
             manifest = tdir / "failures.json"
+            per_seed_timeout = "0.75" if os.name == "nt" else "0.25"
+            elapsed_ceiling = 8.0 if os.name == "nt" else 3.0
             t0 = time.monotonic()
             rc, _, _ = run_cli(
                 "fuzz",
                 "--seeds",
                 "4",
                 "--timeout",
-                "0.25",
+                per_seed_timeout,
                 "--jobs",
                 "2",
                 "--manifest",
@@ -260,7 +271,11 @@ class TestFuzzSubcommand(unittest.TestCase):
             )
             elapsed = time.monotonic() - t0
             self.assertEqual(rc, 1)
-            self.assertLess(elapsed, 3.0, "Grandchild holding stdout open must not hang timeout cleanup")
+            self.assertLess(
+                elapsed,
+                elapsed_ceiling,
+                "Grandchild holding stdout open must not hang timeout cleanup",
+            )
 
             saved = json.loads(manifest.read_text(encoding="utf-8"))
             self.assertEqual(saved["total_seeds"], 4)
@@ -834,6 +849,7 @@ class TestLiveCliAndAdditionalBoundaries(unittest.TestCase):
         # Single-token command string split cleanly via shlex with shell=False
         with tempfile.TemporaryDirectory() as tmp:
             m = Path(tmp) / "m.json"
+            quoted_py = shlex.quote(Path(sys.executable).as_posix())
             rc, _, err = run_cli(
                 "fuzz",
                 "--seeds",
@@ -843,7 +859,7 @@ class TestLiveCliAndAdditionalBoundaries(unittest.TestCase):
                 "--manifest",
                 str(m),
                 "--",
-                f"{sys.executable} -c 'import os; assert int(os.environ[\"OVERLORD_SEED\"]) in (0, 1)'",
+                f"{quoted_py} -c 'import os; assert int(os.environ[\"OVERLORD_SEED\"]) in (0, 1)'",
             )
             self.assertEqual(rc, 0, err)
 
@@ -1044,32 +1060,42 @@ class TestRedTeamFixRegressions(unittest.TestCase):
 
             # 2. Direct file symlink inside --root pointing outside --root -> exit 2
             link_file = root / "tests" / "test_escape.py"
-            link_file.symlink_to(outside_prop)
-            rc, _, _ = run_cli(
-                "ratchet",
-                "--manifest",
-                str(manifest),
-                "--root",
-                str(root),
-                "--tests-glob",
-                "tests/*.py",
-            )
-            self.assertEqual(rc, 2)
-            link_file.unlink()
+            try:
+                link_file.symlink_to(outside_prop)
+                file_symlink_ok = True
+            except OSError:
+                file_symlink_ok = False
+            if file_symlink_ok:
+                rc, _, _ = run_cli(
+                    "ratchet",
+                    "--manifest",
+                    str(manifest),
+                    "--root",
+                    str(root),
+                    "--tests-glob",
+                    "tests/*.py",
+                )
+                self.assertEqual(rc, 2)
+                link_file.unlink()
 
             # 3. Directory symlink inside --root pointing outside --root -> exit 2
             link_dir = root / "tests" / "escaped_dir"
-            link_dir.symlink_to(outside)
-            rc, _, _ = run_cli(
-                "ratchet",
-                "--manifest",
-                str(manifest),
-                "--root",
-                str(root),
-                "--tests-glob",
-                "tests/**/*.py",
-            )
-            self.assertEqual(rc, 2)
+            try:
+                link_dir.symlink_to(outside, target_is_directory=True)
+                dir_symlink_ok = True
+            except OSError:
+                dir_symlink_ok = False
+            if dir_symlink_ok:
+                rc, _, _ = run_cli(
+                    "ratchet",
+                    "--manifest",
+                    str(manifest),
+                    "--root",
+                    str(root),
+                    "--tests-glob",
+                    "tests/**/*.py",
+                )
+                self.assertEqual(rc, 2)
 
     def test_subtract_counter_mismatch_and_string_literal_comment_tokens(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1366,6 +1392,64 @@ class TestInitSubcommand(unittest.TestCase):
             self.assertEqual(rc8, 0, err8)
             rem_act = next(a for a in json.loads(out8)["actions"] if a["relpath"] == "AGENTS.md")
             self.assertEqual(rem_act["action"], "unchanged")
+
+    def test_init_remove_agent_doc_is_remove_only_and_preserves_custom_config(self) -> None:
+        # 1. Customized L3/game-and-simulation repo: --remove-agent-doc without --tier/--domain/--force
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "AGENTS.md").write_text("# Custom Repo\n", encoding="utf-8")
+            rc1, _, err1 = run_cli(
+                "init",
+                "--root",
+                str(root),
+                "--tier",
+                "L3",
+                "--domain",
+                "game-and-simulation",
+                "--inject-agent-doc",
+                "AGENTS.md",
+            )
+            self.assertEqual(rc1, 0, err1)
+            cfg_bytes_before = (root / ".overlord.json").read_bytes()
+            gi_bytes_before = (root / ".gitignore").read_bytes()
+
+            rc2, out2, err2 = run_cli(
+                "init",
+                "--root",
+                str(root),
+                "--remove-agent-doc",
+                "AGENTS.md",
+                "--json",
+            )
+            self.assertEqual(rc2, 0, err2)
+            data2 = json.loads(out2)
+            self.assertEqual([a["relpath"] for a in data2["actions"]], ["AGENTS.md"])
+            self.assertEqual(data2["actions"][0]["action"], "remove")
+            self.assertEqual((root / ".overlord.json").read_bytes(), cfg_bytes_before)
+            self.assertEqual((root / ".gitignore").read_bytes(), gi_bytes_before)
+            doc_after = (root / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("# Custom Repo", doc_after)
+            self.assertNotIn("<!-- overlord-mode:start -->", doc_after)
+
+        # 2. Bare repo containing only AGENTS.md: must NOT create .overlord.json or .gitignore
+        with tempfile.TemporaryDirectory() as tmp:
+            bare = Path(tmp)
+            (bare / "AGENTS.md").write_text(
+                "# Bare\n\n<!-- overlord-mode:start -->\nhello\n<!-- overlord-mode:end -->\n",
+                encoding="utf-8",
+            )
+            rc3, out3, err3 = run_cli(
+                "init",
+                "--root",
+                str(bare),
+                "--remove-agent-doc",
+                "AGENTS.md",
+                "--json",
+            )
+            self.assertEqual(rc3, 0, err3)
+            self.assertFalse((bare / ".overlord.json").exists())
+            self.assertFalse((bare / ".gitignore").exists())
+            self.assertEqual((bare / "AGENTS.md").read_text(encoding="utf-8"), "# Bare\n")
 
     def test_init_malformed_markers_traversal_and_escaping_symlinks_exit_2(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

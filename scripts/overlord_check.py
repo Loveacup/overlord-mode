@@ -2008,7 +2008,7 @@ def _language_defaults(language: str) -> tuple[list[str], str]:
     return [], "tests/**/*"
 
 
-def _render_overlord_ratchet_workflow(language: str, tests_glob: str, test_cmd: Sequence[str]) -> str:
+def _render_overlord_ratchet_workflow(tests_glob: str, test_cmd: Sequence[str]) -> str:
     test_step = ""
     if test_cmd:
         cmd_str = " ".join(shlex.quote(tok) for tok in test_cmd)
@@ -2179,70 +2179,72 @@ def handle_init(raw_args: Sequence[str]) -> int:
 
     # Plan all writes and fail closed BEFORE mutating any file
     planned_ops: list[dict[str, Any]] = []
+    remove_only = (ns.remove_agent_doc is not None) and (not ns.with_ci)
 
-    # 1. .overlord.json
-    cfg_path = _resolve_safe_relpath(root_path, ".overlord.json", ".overlord.json")
-    if not cfg_path.exists():
-        planned_ops.append({"relpath": ".overlord.json", "path": cfg_path, "action": "create", "content": config_text})
-    else:
-        try:
-            existing_cfg_raw = cfg_path.read_text(encoding="utf-8")
-            existing_cfg_obj = json.loads(existing_cfg_raw, parse_constant=_reject_json_constant)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValidationError):
-            existing_cfg_obj = None
-        if existing_cfg_obj == config_payload:
-            planned_ops.append({"relpath": ".overlord.json", "path": cfg_path, "action": "unchanged", "content": None})
-        elif ns.force:
-            planned_ops.append({"relpath": ".overlord.json", "path": cfg_path, "action": "update", "content": config_text})
-        else:
-            raise ValidationError(
-                f"Existing '{cfg_path}' differs from generated config. Pass --force to overwrite."
-            )
-
-    # 2. .gitignore
-    gi_path = _resolve_safe_relpath(root_path, ".gitignore", ".gitignore")
-    ignore_entry = "overlord-artifacts/"
-    if not gi_path.exists():
-        planned_ops.append(
-            {"relpath": ".gitignore", "path": gi_path, "action": "create", "content": f"{ignore_entry}\n"}
-        )
-    else:
-        try:
-            gi_existing = gi_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            raise ValidationError(f"Unable to read '{gi_path}': {exc}") from exc
-        gi_lines = [ln.strip() for ln in gi_existing.splitlines()]
-        if ignore_entry in gi_lines:
-            planned_ops.append({"relpath": ".gitignore", "path": gi_path, "action": "unchanged", "content": None})
-        else:
-            if gi_existing == "":
-                gi_new = f"{ignore_entry}\n"
-            elif gi_existing.endswith("\n"):
-                gi_new = f"{gi_existing}{ignore_entry}\n"
-            else:
-                gi_new = f"{gi_existing}\n{ignore_entry}\n"
-            planned_ops.append({"relpath": ".gitignore", "path": gi_path, "action": "update", "content": gi_new})
-
-    # 3. Optional --with-ci
-    if ns.with_ci:
-        ci_rel = ".github/workflows/overlord-ratchet.yml"
-        ci_path = _resolve_safe_relpath(root_path, ci_rel, "--with-ci")
-        ci_content = _render_overlord_ratchet_workflow(language, tests_glob, test_cmd)
-        if not ci_path.exists():
-            planned_ops.append({"relpath": ci_rel, "path": ci_path, "action": "create", "content": ci_content})
+    if not remove_only:
+        # 1. .overlord.json
+        cfg_path = _resolve_safe_relpath(root_path, ".overlord.json", ".overlord.json")
+        if not cfg_path.exists():
+            planned_ops.append({"relpath": ".overlord.json", "path": cfg_path, "action": "create", "content": config_text})
         else:
             try:
-                ci_existing = ci_path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                raise ValidationError(f"Unable to read '{ci_path}': {exc}") from exc
-            if ci_existing == ci_content:
-                planned_ops.append({"relpath": ci_rel, "path": ci_path, "action": "unchanged", "content": None})
+                existing_cfg_raw = cfg_path.read_text(encoding="utf-8")
+                existing_cfg_obj = json.loads(existing_cfg_raw, parse_constant=_reject_json_constant)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValidationError):
+                existing_cfg_obj = None
+            if existing_cfg_obj == config_payload:
+                planned_ops.append({"relpath": ".overlord.json", "path": cfg_path, "action": "unchanged", "content": None})
             elif ns.force:
-                planned_ops.append({"relpath": ci_rel, "path": ci_path, "action": "update", "content": ci_content})
+                planned_ops.append({"relpath": ".overlord.json", "path": cfg_path, "action": "update", "content": config_text})
             else:
                 raise ValidationError(
-                    f"Existing '{ci_path}' differs from generated workflow. Pass --force to overwrite."
+                    f"Existing '{cfg_path}' differs from generated config. Pass --force to overwrite."
                 )
+
+        # 2. .gitignore
+        gi_path = _resolve_safe_relpath(root_path, ".gitignore", ".gitignore")
+        ignore_entry = "overlord-artifacts/"
+        if not gi_path.exists():
+            planned_ops.append(
+                {"relpath": ".gitignore", "path": gi_path, "action": "create", "content": f"{ignore_entry}\n"}
+            )
+        else:
+            try:
+                gi_existing = gi_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise ValidationError(f"Unable to read '{gi_path}': {exc}") from exc
+            gi_lines = [ln.strip() for ln in gi_existing.splitlines()]
+            if ignore_entry in gi_lines:
+                planned_ops.append({"relpath": ".gitignore", "path": gi_path, "action": "unchanged", "content": None})
+            else:
+                if gi_existing == "":
+                    gi_new = f"{ignore_entry}\n"
+                elif gi_existing.endswith("\n"):
+                    gi_new = f"{gi_existing}{ignore_entry}\n"
+                else:
+                    gi_new = f"{gi_existing}\n{ignore_entry}\n"
+                planned_ops.append({"relpath": ".gitignore", "path": gi_path, "action": "update", "content": gi_new})
+
+        # 3. Optional --with-ci
+        if ns.with_ci:
+            ci_rel = ".github/workflows/overlord-ratchet.yml"
+            ci_path = _resolve_safe_relpath(root_path, ci_rel, "--with-ci")
+            ci_content = _render_overlord_ratchet_workflow(tests_glob, test_cmd)
+            if not ci_path.exists():
+                planned_ops.append({"relpath": ci_rel, "path": ci_path, "action": "create", "content": ci_content})
+            else:
+                try:
+                    ci_existing = ci_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError) as exc:
+                    raise ValidationError(f"Unable to read '{ci_path}': {exc}") from exc
+                if ci_existing == ci_content:
+                    planned_ops.append({"relpath": ci_rel, "path": ci_path, "action": "unchanged", "content": None})
+                elif ns.force:
+                    planned_ops.append({"relpath": ci_rel, "path": ci_path, "action": "update", "content": ci_content})
+                else:
+                    raise ValidationError(
+                        f"Existing '{ci_path}' differs from generated workflow. Pass --force to overwrite."
+                    )
 
     # 4. Optional --inject-agent-doc / --remove-agent-doc
     if ns.inject_agent_doc is not None:

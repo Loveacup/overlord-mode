@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import shutil
+import sys
 from typing import Any, Mapping, Sequence
 
 SKILL_NAME = "overlord-mode"
@@ -221,9 +222,17 @@ def _abs_lexical(path: Path) -> Path:
     return Path(os.path.abspath(str(path)))
 
 
+def _norm_compare(path: Path | str) -> str:
+    """Normalize a path for case-aware comparisons (case-insensitive on macOS and Windows)."""
+    norm = os.path.normcase(os.path.normpath(str(path)))
+    if sys.platform == "darwin" or os.name == "nt":
+        return norm.lower()
+    return norm
+
+
 def _path_is_or_under(candidate: Path, protected: Path) -> bool:
-    cand_norm = Path(os.path.normcase(str(candidate)))
-    prot_norm = Path(os.path.normcase(str(protected)))
+    cand_norm = Path(_norm_compare(candidate))
+    prot_norm = Path(_norm_compare(protected))
     return cand_norm == prot_norm or cand_norm.is_relative_to(prot_norm)
 
 
@@ -350,7 +359,7 @@ def _dedupe_paths(paths: Sequence[Path]) -> list[Path]:
     out: list[Path] = []
     seen: set[str] = set()
     for p in paths:
-        key = os.path.normcase(os.path.abspath(str(p)))
+        key = _norm_compare(os.path.abspath(str(p)))
         if key not in seen:
             seen.add(key)
             out.append(p)
@@ -459,7 +468,7 @@ def _check_protected_candidate(
     if _is_filesystem_root(candidate):
         raise ProtectedPathError(f"Refusing to operate on filesystem root ({label}): {candidate}")
     for home_root in home_roots:
-        if Path(os.path.normcase(str(candidate))) == Path(os.path.normcase(str(home_root))):
+        if _norm_compare(candidate) == _norm_compare(home_root):
             raise ProtectedPathError(
                 f"Refusing to operate directly on home directory ({label}): {candidate}"
             )
@@ -587,8 +596,8 @@ def validate_safe_install_dir(
 
     for cand in dest_res_candidates:
         for src in (source_lex, source_res):
-            cand_norm = Path(os.path.normcase(str(cand)))
-            src_norm = Path(os.path.normcase(str(src)))
+            cand_norm = Path(_norm_compare(cand))
+            src_norm = Path(_norm_compare(src))
             if cand_norm == src_norm or src_norm.is_relative_to(cand_norm):
                 raise ProtectedPathError(
                     f"Destination '{dest_dir}' overlaps source repository '{source_repo}'; refusing self-overwrite"
