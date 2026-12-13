@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="420" viewBox="0 0 1100 420" role="img" aria-labelledby="arch-title arch-desc">
+<title id="arch-title">How overlord-mode routes work across L1, L2 and L3</title>
+<desc id="arch-desc">Risk triage sends each task down exactly one of three tracks. L1 Lean: empirical boot and drive, then pass. L2 Ratchet: 0-token seed fuzzing, where a failing seed goes to a fix and is replayed with --replay until it passes; then property-test ratchet, cold red-team audit and post-green subtraction, then pass. L3 Overlord: three Arena worktrees run in parallel, a cross-judge picks and grafts the best mechanisms, invariants are checked with TLA+ or Lean, then the full set of L2 gates runs before pass.</desc>
+<defs>
+<marker id="ms" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#94A3B8"/></marker>
+<marker id="me" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#10B981"/></marker>
+<marker id="ma" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#F59E0B"/></marker>
+<marker id="mc" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#EF4444"/></marker>
+<marker id="my" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="11" markerHeight="11" markerUnits="userSpaceOnUse" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#38BDF8"/></marker>
+</defs>
+<rect x="2" y="2" width="1096" height="416" rx="20" fill="#0F172A" stroke="#475569" stroke-width="2.5"/>
+<rect id="triage" x="14" y="131" width="132" height="120" rx="12" fill="#1E293B" stroke="#CBD5E1" stroke-width="3"/>
+<text x="80.0" y="184.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="36" font-weight="700" fill="#F8FAFC" text-anchor="middle" data-in="triage">Risk</text>
+<text x="80.0" y="226.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="36" font-weight="700" fill="#F8FAFC" text-anchor="middle" data-in="triage">Triage</text>
+<line x1="146" y1="191" x2="160" y2="191" stroke="#CBD5E1" stroke-width="3"/>
+<line x1="160" y1="54" x2="160" y2="334" stroke="#CBD5E1" stroke-width="3"/>
+<line x1="160" y1="54" x2="172" y2="54" stroke="#10B981" stroke-width="3" marker-end="url(#me)"/>
+<line x1="160" y1="143" x2="172" y2="143" stroke="#F59E0B" stroke-width="3" marker-end="url(#ma)"/>
+<line x1="160" y1="334" x2="172" y2="334" stroke="#38BDF8" stroke-width="3" marker-end="url(#my)"/>
+<rect id="chip-L1" x="174" y="14" width="128" height="80" rx="12" fill="#0B2A22" stroke="#10B981" stroke-width="3"/>
+<text x="238.0" y="53.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="38" font-weight="700" fill="#10B981" text-anchor="middle" data-in="chip-L1">L1</text>
+<text x="238.0" y="83.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="28" font-weight="600" fill="#CBD5E1" text-anchor="middle" data-in="chip-L1">Lean</text>
+<rect id="chip-L2" x="174" y="103" width="128" height="80" rx="12" fill="#2E2108" stroke="#F59E0B" stroke-width="3"/>
+<text x="238.0" y="142.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="38" font-weight="700" fill="#F59E0B" text-anchor="middle" data-in="chip-L2">L2</text>
+<text x="238.0" y="172.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="28" font-weight="600" fill="#CBD5E1" text-anchor="middle" data-in="chip-L2">Ratchet</text>
+<rect id="chip-L3" x="174" y="294" width="128" height="80" rx="12" fill="#0A2433" stroke="#38BDF8" stroke-width="3"/>
+<text x="238.0" y="333.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="38" font-weight="700" fill="#38BDF8" text-anchor="middle" data-in="chip-L3">L3</text>
+<text x="238.0" y="363.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="28" font-weight="600" fill="#CBD5E1" text-anchor="middle" data-in="chip-L3">Overlord</text>
+<rect id="pass" x="990" y="14" width="94" height="360" rx="16" fill="#0B2A22" stroke="#10B981" stroke-width="3"/>
+<text x="1037.0" y="206.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="34" font-weight="700" fill="#34D399" text-anchor="middle" data-in="pass">PASS</text>
+<rect id="l1-boot" x="322" y="16" width="244" height="76" rx="12" fill="#1E293B" stroke="#475569" stroke-width="2.5"/>
+<text x="444.0" y="48.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="28" font-weight="500" fill="#94A3B8" text-anchor="middle" data-in="l1-boot">Empirical</text>
+<text x="444.0" y="82.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="34" font-weight="700" fill="#F8FAFC" text-anchor="middle" data-in="l1-boot">Boot &amp; drive</text>
+<line x1="302" y1="54" x2="320" y2="54" stroke="#10B981" stroke-width="2.5" marker-end="url(#me)"/>
+<line x1="566" y1="54" x2="988" y2="54" stroke="#10B981" stroke-width="2.5" marker-end="url(#me)"/>
+<line x1="302" y1="143" x2="320" y2="143" stroke="#F59E0B" stroke-width="2.5" marker-end="url(#ma)"/>
+<rect id="l2-0" x="322" y="105" width="124" height="76" rx="12" fill="#1E293B" stroke="#F59E0B" stroke-width="2.5"/>
+<text x="384.0" y="137.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="28" font-weight="500" fill="#94A3B8" text-anchor="middle" data-in="l2-0">0-token</text>
+<text x="384.0" y="171.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="34" font-weight="700" fill="#F8FAFC" text-anchor="middle" data-in="l2-0">Fuzz</text>
+<rect id="l2-1" x="464" y="105" width="144" height="76" rx="12" fill="#1E293B" stroke="#475569" stroke-width="2.5"/>
+<text x="536.0" y="137.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="28" font-weight="500" fill="#94A3B8" text-anchor="middle" data-in="l2-1">Property</text>
+<text x="536.0" y="171.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="34" font-weight="700" fill="#F8FAFC" text-anchor="middle" data-in="l2-1">Ratchet</text>
+<line x1="446" y1="143" x2="462" y2="143" stroke="#94A3B8" stroke-width="2.5" marker-end="url(#ms)"/>
+<rect id="l2-2" x="626" y="105" width="172" height="76" rx="12" fill="#1E293B" stroke="#475569" stroke-width="2.5"/>
+<text x="712.0" y="137.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="28" font-weight="500" fill="#94A3B8" text-anchor="middle" data-in="l2-2">Cold</text>
+<text x="712.0" y="171.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="34" font-weight="700" fill="#F8FAFC" text-anchor="middle" data-in="l2-2">Red-team</text>
+<line x1="608" y1="143" x2="624" y2="143" stroke="#94A3B8" stroke-width="2.5" marker-end="url(#ms)"/>
+<rect id="l2-3" x="816" y="105" width="154" height="76" rx="12" fill="#1E293B" stroke="#475569" stroke-width="2.5"/>
+<text x="893.0" y="137.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="28" font-weight="500" fill="#94A3B8" text-anchor="middle" data-in="l2-3">Post-green</text>
+<text x="893.0" y="171.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="34" font-weight="700" fill="#F8FAFC" text-anchor="middle" data-in="l2-3">Subtract</text>
+<line x1="798" y1="143" x2="814" y2="143" stroke="#94A3B8" stroke-width="2.5" marker-end="url(#ms)"/>
+<line x1="970" y1="143" x2="988" y2="143" stroke="#10B981" stroke-width="2.5" marker-end="url(#me)"/>
+<rect id="loop" x="322" y="210" width="382" height="44" rx="22" fill="#2A1012" stroke="#EF4444" stroke-width="2.5"/>
+<text x="513.0" y="242.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="28" font-weight="700" fill="#FCA5A5" text-anchor="middle" data-in="loop">FAIL → fix → --replay</text>
+<line x1="420" y1="181" x2="420" y2="208" stroke="#EF4444" stroke-width="3" marker-end="url(#mc)"/>
+<line x1="350" y1="210" x2="350" y2="183" stroke="#10B981" stroke-width="3" marker-end="url(#me)"/>
+<line x1="302" y1="334" x2="332" y2="288.0" stroke="#38BDF8" stroke-width="2.5" marker-end="url(#my)"/>
+<rect id="lane-0" x="334" y="270" width="134" height="36" rx="8" fill="#0A2433" stroke="#38BDF8" stroke-width="2"/>
+<text x="401.0" y="298.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="28" font-weight="600" fill="#BAE6FD" text-anchor="middle" data-in="lane-0">Arena A</text>
+<line x1="468" y1="288.0" x2="486" y2="334" stroke="#38BDF8" stroke-width="2.5" marker-end="url(#my)"/>
+<line x1="302" y1="334" x2="332" y2="334.0" stroke="#38BDF8" stroke-width="2.5" marker-end="url(#my)"/>
+<rect id="lane-1" x="334" y="316" width="134" height="36" rx="8" fill="#0A2433" stroke="#38BDF8" stroke-width="2"/>
+<text x="401.0" y="344.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="28" font-weight="600" fill="#BAE6FD" text-anchor="middle" data-in="lane-1">Arena B</text>
+<line x1="468" y1="334.0" x2="486" y2="334" stroke="#38BDF8" stroke-width="2.5" marker-end="url(#my)"/>
+<line x1="302" y1="334" x2="332" y2="380.0" stroke="#38BDF8" stroke-width="2.5" marker-end="url(#my)"/>
+<rect id="lane-2" x="334" y="362" width="134" height="36" rx="8" fill="#0A2433" stroke="#38BDF8" stroke-width="2"/>
+<text x="401.0" y="390.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="28" font-weight="600" fill="#BAE6FD" text-anchor="middle" data-in="lane-2">Arena C</text>
+<line x1="468" y1="380.0" x2="486" y2="334" stroke="#38BDF8" stroke-width="2.5" marker-end="url(#my)"/>
+<rect id="l3-judge" x="488" y="296" width="170" height="76" rx="12" fill="#1E293B" stroke="#475569" stroke-width="2.5"/>
+<text x="573.0" y="328.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="28" font-weight="500" fill="#94A3B8" text-anchor="middle" data-in="l3-judge">Cross-judge</text>
+<text x="573.0" y="362.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="34" font-weight="700" fill="#F8FAFC" text-anchor="middle" data-in="l3-judge">&amp; graft</text>
+<line x1="658" y1="334" x2="672" y2="334" stroke="#94A3B8" stroke-width="2.5" marker-end="url(#ms)"/>
+<rect id="l3-formal" x="674" y="296" width="178" height="76" rx="12" fill="#1E293B" stroke="#475569" stroke-width="2.5"/>
+<text x="763.0" y="328.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="28" font-weight="500" fill="#94A3B8" text-anchor="middle" data-in="l3-formal">Invariants</text>
+<text x="763.0" y="362.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="30" font-weight="700" fill="#F8FAFC" text-anchor="middle" data-in="l3-formal">TLA+ / Lean</text>
+<line x1="852" y1="334" x2="866" y2="334" stroke="#94A3B8" stroke-width="2.5" marker-end="url(#ms)"/>
+<rect id="l3-gates" x="868" y="296" width="102" height="76" rx="12" fill="#2E2108" stroke="#F59E0B" stroke-width="2.5" stroke-dasharray="9 6"/>
+<text x="919.0" y="332.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace" font-size="34" font-weight="700" fill="#F59E0B" text-anchor="middle" data-in="l3-gates">L2</text>
+<text x="919.0" y="362.0" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="30" font-weight="700" fill="#F8FAFC" text-anchor="middle" data-in="l3-gates">gates</text>
+<line x1="970" y1="334" x2="988" y2="334" stroke="#10B981" stroke-width="2.5" marker-end="url(#me)"/>
+</svg>
