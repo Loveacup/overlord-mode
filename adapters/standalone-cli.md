@@ -1,6 +1,6 @@
 # Adapter: Standalone CLI (`adapters/standalone-cli.md`)
 
-Use this adapter when running `overlord-mode` directly inside a single agent CLI (`antigravity` / `agy`, `pi`, `kiro`, `omp`, `codex`, `claude`, `cursor`, or `hermes` without cross-CLI delegation).
+Use this adapter when running `overlord-mode` directly inside any single standalone agent CLI (`dsh`, `claude-code`, `codex`, `cursor`, `antigravity` / `agy`, `gemini-cli`, `opencode`, `pi`, `omp`, `kiro`, `hermes`, `github-copilot`, `windsurf`, `cline`, `roo`, `goose`, `kimi-code`, `qwen-code`, or any custom `--target-dir` harness without cross-CLI delegation).
 
 ---
 
@@ -122,3 +122,46 @@ Prefer ephemeral invocations when running property-based tests, microbenchmarks,
   hyperfine --warmup 2 --runs 10 './target/release/app --bench-fixture'
   tokei --exclude .git --exclude target --exclude overlord-artifacts .
   ```
+
+---
+
+## 5. DeepSeek Harness (`dsh`) & Universal Standalone CLI Compatibility
+
+`scripts/setup.py` and `scripts/overlord_check.py doctor` share a single registry (`scripts/cli_registry.py`) covering **19 canonical standalone CLIs** plus arbitrary `--target-dir <path>` targets.
+
+### DeepSeek Harness (`dsh`) Discovery & `.system` Isolation
+- **Hot-reload discovery precedence**: `.dsh/skills` -> `.agents/skills` -> `~/.dsh/skills` (or `$DSH_HOME/skills`) -> `~/.agents/skills`.
+- **Reserved `.system` boundary**: The `.system` subdirectory under DSH skills directories (`$DSH_HOME/skills/.system`, `~/.dsh/skills/.system`, `.dsh/skills/.system`) is strictly excluded and read-protected. Both `scripts/setup.py` and `scripts/cli_registry.py` reject any target resolving inside `.system` (`exit 2`).
+- **Oh My Pi (`omp`) boundary**: `omp` uses `~/.agents/pools/omp` (when present) or `~/.agents/skills`; `~/.omp/**` is strictly off-limits and never probed or modified.
+
+### 19-CLI Skill Path Summary
+
+| Canonical ID | CLI / Harness | Global Skills Target (Env Override) | Project Target |
+| :--- | :--- | :--- | :--- |
+| `dsh` | DeepSeek Harness | `$DSH_HOME/skills` or `~/.dsh/skills` | `.dsh/skills` |
+| `claude-code` | Claude Code | `$CLAUDE_CONFIG_DIR/skills` or `~/.claude/skills` | `.claude/skills` |
+| `codex` | Codex CLI | `$CODEX_HOME/skills` or `~/.codex/skills` | `.agents/skills` |
+| `cursor` | Cursor | `~/.cursor/skills` | `.agents/skills` |
+| `antigravity` | Antigravity (`agy`) | `~/.gemini` -> `config/skills` | `.agents/skills` |
+| `gemini-cli` | Gemini CLI | `~/.gemini/skills` | `.agents/skills` |
+| `opencode` | OpenCode | `$XDG_CONFIG_HOME/opencode/skills` or `~/.config/opencode/skills` | `.agents/skills` |
+| `pi` | Pi | `~/.pi/agent/skills` | `.agents/skills` |
+| `omp` | Oh My Pi | `~/.agents/pools/omp` (else `~/.agents/skills`) | `.agents/skills` |
+| `kiro` | Kiro CLI | `~/.kiro/skills` | `.kiro/skills` |
+| `hermes` | Hermes Agent | `$HERMES_HOME/skills` or `~/.hermes/skills` | `.hermes/skills` |
+| `github-copilot` | GitHub Copilot | `~/.copilot/skills` | `.agents/skills` |
+| `windsurf` | Windsurf | `~/.codeium/windsurf/skills` | `.windsurf/skills` |
+| `cline` | Cline | `~/.agents/skills` | `.agents/skills` |
+| `roo` | Roo Code | `~/.roo/skills` | `.roo/skills` |
+| `goose` | Goose | `$XDG_CONFIG_HOME/goose/skills` or `~/.config/goose/skills` | `.agents/skills` |
+| `kimi-code` | Kimi Code CLI | `~/.agents/skills` | `.agents/skills` |
+| `qwen-code` | Qwen Code | `~/.qwen/skills` | `.qwen/skills` |
+| `universal` | Standard `.agents/skills` | `~/.agents/skills` | `.agents/skills` |
+
+For any other harness, run `python3 scripts/setup.py --target-dir <path> --yes`.
+
+### Completing `L1`, `L2`, and `L3` Solo (Zero External Orchestrator)
+Any single standalone CLI — including `dsh`, Claude Code, Codex, Cursor, OpenCode, Gemini CLI, Kiro, Pi, or Hermes — can execute all three intensity tiers locally:
+- **`L1` Solo**: Implement directly on the working branch, boot the real binary/process, verify live outputs, and stop without ceremony.
+- **`L2` Solo**: Extract explicit invariants, run `overlord_check.py fuzz` + `--replay`, lock every failure class into a permanent property test checked by `overlord_check.py ratchet`, open a **brand-new clean CLI session** with only `git diff` + invariants for the cold red-team audit, and gate post-green cleanup via `snapshot` + `subtract`.
+- **`L3` Solo**: Create `2–3` sibling worktrees with `git worktree add`, run each candidate from the same neutral 4-Part Brief in separate clean CLI sessions, evaluate all candidates identically with `overlord_check.py` and `hyperfine`, graft winning mechanisms into the champion branch, run a bounded state-space/formal proof where applicable, and remove losing worktrees and branches.

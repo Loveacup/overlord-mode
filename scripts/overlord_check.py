@@ -6,6 +6,8 @@ Subcommands:
   snapshot  Capture repository code line counts and optional median benchmark latency.
   subtract  Gate post-green code subtraction against LOC bloat, test failure, or speed regression.
   ratchet   Verify zero unresolved fuzz seeds and enforce permanent property-test markers.
+  doctor    Read-only environment readiness check across L1/L2/L3 tools and 19 standalone CLIs.
+  init      Initialize project .overlord.json, .gitignore, optional CI workflow, and agent doc block.
 """
 
 from __future__ import annotations
@@ -14,10 +16,12 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+import importlib.metadata
 import json
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
+import pkgutil
 import shlex
 import shutil
 import signal
@@ -27,6 +31,12 @@ import sys
 import tempfile
 import time
 from typing import Any, Sequence
+
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import cli_registry  # noqa: E402
 
 SCHEMA_VERSION = 1
 
@@ -181,9 +191,9 @@ def load_json_object(path: Path, label: str) -> dict[str, Any]:
     return data
 
 
-def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    """Write JSON atomically via a sibling temporary file and os.replace."""
-    if path.exists() and path.is_dir():
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write UTF-8 text atomically via a sibling temporary file and os.replace."""
+    if path.exists() and path.is_dir() and not path.is_symlink():
         raise ValidationError(f"Output path is an existing directory: {path}")
     parent = path.parent if str(path.parent) != "" else Path(".")
     try:
@@ -200,21 +210,27 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             prefix=f".{path.name}.",
             suffix=".tmp",
             delete=False,
+            newline="\n",
         ) as tmp_file:
             tmp_path = tmp_file.name
-            tmp_file.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+            tmp_file.write(text)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
         os.replace(tmp_path, path)
         tmp_path = None
     except OSError as exc:
-        raise ValidationError(f"Failed atomic JSON write to '{path}': {exc}") from exc
+        raise ValidationError(f"Failed atomic write to '{path}': {exc}") from exc
     finally:
         if tmp_path is not None:
             try:
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """Write JSON atomically via a sibling temporary file and os.replace."""
+    atomic_write_text(path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
 
 
 def normalize_command(tokens: Sequence[str] | None) -> list[str]:
@@ -247,10 +263,26 @@ def truncate_utf8(raw: bytes, max_bytes: int) -> str:
     return raw[:max_bytes].decode("utf-8", errors="replace")
 
 
+_WIN_NEW_PROCESS_GROUP = 0x00000200
+
+
 def _terminate_process_group_before_reap(proc: subprocess.Popen[bytes]) -> None:
-    """Terminate an owned child process group before proc.wait() reaps the leader PID."""
+    """Terminate an owned child process tree/group before proc.wait() reaps the leader PID."""
     if proc.returncode is not None:
         return
+    if os.name == "nt":
+        run_command_bounded(
+            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+            timeout_sec=5.0,
+            new_process_group=False,
+        )
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        return
+
     pgid = proc.pid
     try:
         os.killpg(pgid, signal.SIGTERM)
@@ -305,9 +337,11 @@ def run_command_bounded(
     timeout_sec: float,
     env: dict[str, str] | None = None,
     cwd: Path | None = None,
+    new_process_group: bool = True,
 ) -> CommandResult:
-    """Execute argv with shell=False in its own session and bounded process-group timeout."""
+    """Execute argv with shell=False in its own process group and bounded timeout."""
     start_ns = time.monotonic_ns()
+    cwd_str = str(cwd) if cwd is not None else None
     try:
         proc = subprocess.Popen(
             list(argv),
@@ -316,8 +350,9 @@ def run_command_bounded(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
-            cwd=str(cwd) if cwd is not None else None,
-            start_new_session=True,
+            cwd=cwd_str,
+            start_new_session=(new_process_group and os.name != "nt"),
+            creationflags=(_WIN_NEW_PROCESS_GROUP if (new_process_group and os.name == "nt") else 0),
         )
     except FileNotFoundError as exc:
         elapsed_ms = (time.monotonic_ns() - start_ns) / 1_000_000.0
@@ -342,7 +377,13 @@ def run_command_bounded(
     except subprocess.TimeoutExpired as exc:
         partial_out = exc.stdout if isinstance(exc.stdout, bytes) else None
         partial_err = exc.stderr if isinstance(exc.stderr, bytes) else None
-        _terminate_process_group_before_reap(proc)
+        if new_process_group:
+            _terminate_process_group_before_reap(proc)
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
         out_bytes, err_bytes = _drain_after_timeout(proc, partial_out, partial_err)
         elapsed_ms = (time.monotonic_ns() - start_ns) / 1_000_000.0
         return CommandResult(
@@ -353,7 +394,13 @@ def run_command_bounded(
             stderr_bytes=err_bytes,
         )
     except KeyboardInterrupt:
-        _terminate_process_group_before_reap(proc)
+        if new_process_group:
+            _terminate_process_group_before_reap(proc)
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
         _drain_after_timeout(proc, None, None)
         raise
 
@@ -546,6 +593,9 @@ def _parse_int(raw: str, flag_name: str) -> int:
 _PASSTHROUGH_ENV_KEYS: tuple[str, ...] = (
     "PATH",
     "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
     "TMPDIR",
     "TEMP",
     "TMP",
@@ -553,8 +603,12 @@ _PASSTHROUGH_ENV_KEYS: tuple[str, ...] = (
     "LC_ALL",
     "PYTHONPATH",
     "PYTHONHOME",
+    "PYTHONDONTWRITEBYTECODE",
     "VIRTUAL_ENV",
     "SYSTEMROOT",
+    "WINDIR",
+    "PATHEXT",
+    "COMSPEC",
 )
 
 
@@ -1570,6 +1624,719 @@ def handle_ratchet(raw_args: Sequence[str]) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Subcommand 4: doctor (strictly read-only readiness probe)
+# ---------------------------------------------------------------------------
+
+
+_INSTALL_HINTS: dict[str, dict[str, str]] = {
+    "python3": {
+        "darwin": "brew install python@3.12",
+        "linux": "Install Python 3.10+ via your distro package manager (e.g. apt install python3)",
+        "windows": "winget install Python.Python.3.12",
+    },
+    "git": {
+        "darwin": "brew install git",
+        "linux": "Install git via your distro package manager (e.g. apt install git)",
+        "windows": "winget install Git.Git",
+    },
+    "uv": {
+        "darwin": "brew install uv",
+        "linux": "pip install --user uv",
+        "windows": "winget install astral-sh.uv",
+    },
+    "pytest": {
+        "darwin": "python3 -m pip install --user pytest",
+        "linux": "python3 -m pip install --user pytest",
+        "windows": "python -m pip install --user pytest",
+    },
+    "hypothesis": {
+        "darwin": "uv run --with hypothesis python3 -m unittest (or pip install --user hypothesis)",
+        "linux": "uv run --with hypothesis python3 -m unittest (or pip install --user hypothesis)",
+        "windows": "uv run --with hypothesis python -m unittest (or pip install --user hypothesis)",
+    },
+    "node": {
+        "darwin": "brew install node",
+        "linux": "Install Node.js LTS via your distro package manager or fnm/nvm",
+        "windows": "winget install OpenJS.NodeJS.LTS",
+    },
+    "npm": {
+        "darwin": "brew install node",
+        "linux": "Install npm alongside Node.js via your distro package manager",
+        "windows": "winget install OpenJS.NodeJS.LTS",
+    },
+    "cargo": {
+        "darwin": "brew install rust",
+        "linux": "Install rustup/cargo via your distro package manager or https://rustup.rs",
+        "windows": "winget install Rustlang.Rustup",
+    },
+    "tokei": {
+        "darwin": "brew install tokei",
+        "linux": "cargo install tokei",
+        "windows": "cargo install tokei",
+    },
+    "hyperfine": {
+        "darwin": "brew install hyperfine",
+        "linux": "cargo install hyperfine",
+        "windows": "winget install sharkdp.hyperfine",
+    },
+    "tlc_or_java": {
+        "darwin": "brew install openjdk (and download tla2tools.jar for TLC)",
+        "linux": "Install OpenJDK via your distro package manager (and tla2tools.jar for TLC)",
+        "windows": "winget install EclipseAdoptium.Temurin.21.JDK",
+    },
+    "lean": {
+        "darwin": "brew install elan-init",
+        "linux": "Install elan from https://github.com/leanprover/elan/releases",
+        "windows": "winget install LeanProver.elan",
+    },
+    "call-cli": {
+        "darwin": "Install @botiverse/oar / call-cli v2 for heterogeneous cross-CLI orchestration",
+        "linux": "Install @botiverse/oar / call-cli v2 for heterogeneous cross-CLI orchestration",
+        "windows": "Install @botiverse/oar / call-cli v2 for heterogeneous cross-CLI orchestration",
+    },
+    "orca": {
+        "darwin": "Install Orca multi-agent IDE CLI for multi-role worker orchestration",
+        "linux": "Install Orca multi-agent IDE CLI for multi-role worker orchestration",
+        "windows": "Install Orca multi-agent IDE CLI for multi-role worker orchestration",
+    },
+}
+
+
+def _platform_bucket() -> str:
+    if sys.platform == "darwin":
+        return "darwin"
+    if os.name == "nt" or sys.platform.startswith("win"):
+        return "windows"
+    return "linux"
+
+
+def _tool_hint(tool_name: str, platform_key: str) -> str:
+    table = _INSTALL_HINTS.get(tool_name, {})
+    return table.get(platform_key) or table.get("linux") or f"Install {tool_name}"
+
+
+def _has_python_module(module_name: str) -> bool:
+    """Check whether a Python package/module is installed without importing it."""
+    try:
+        importlib.metadata.distribution(module_name)
+        return True
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    return any(mod.name == module_name for mod in pkgutil.iter_modules())
+
+
+def handle_doctor(raw_args: Sequence[str]) -> int:
+    parser = _FailClosedParser(
+        prog="overlord_check.py doctor",
+        description="Read-only environment readiness check across L1/L2/L3 tools and 19 standalone CLIs.",
+    )
+    parser.add_argument(
+        "--project",
+        type=str,
+        default=None,
+        help="Optional project directory to probe for project-scoped skill installs.",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit pure JSON output only.")
+    ns = parser.parse_args(list(raw_args))
+
+    project_path: Path | None = None
+    if ns.project is not None:
+        project_path = Path(ns.project)
+        if not project_path.exists() or not project_path.is_dir():
+            raise ValidationError(f"--project must be an existing directory: {project_path}")
+
+    plat = _platform_bucket()
+
+    def check_bin(name: str) -> dict[str, Any]:
+        found = shutil.which(name)
+        return {
+            "name": name,
+            "available": found is not None,
+            "path": found,
+            "install_hint": None if found is not None else _tool_hint(name, plat),
+        }
+
+    py_ok = sys.version_info >= (3, 10)
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    l1_tools = [
+        {
+            "name": "python3",
+            "available": py_ok,
+            "version": py_ver,
+            "path": sys.executable,
+            "install_hint": None if py_ok else _tool_hint("python3", plat),
+        },
+        check_bin("git"),
+    ]
+
+    pytest_bin = shutil.which("pytest")
+    pytest_ok = (pytest_bin is not None) or _has_python_module("pytest")
+
+    hyp_ok = _has_python_module("hypothesis")
+
+    l2_tools = [
+        check_bin("uv"),
+        {
+            "name": "pytest",
+            "available": pytest_ok,
+            "path": pytest_bin,
+            "install_hint": None if pytest_ok else _tool_hint("pytest", plat),
+        },
+        {
+            "name": "hypothesis",
+            "available": hyp_ok,
+            "path": None,
+            "install_hint": None if hyp_ok else _tool_hint("hypothesis", plat),
+        },
+        check_bin("node"),
+        check_bin("npm"),
+        check_bin("cargo"),
+        check_bin("tokei"),
+        check_bin("hyperfine"),
+    ]
+
+    tlc_bin = shutil.which("tlc")
+    java_bin = shutil.which("java")
+    tlc_or_java_path = tlc_bin or java_bin
+    tlc_or_java_ok = tlc_or_java_path is not None
+
+    l3_tools = [
+        {
+            "name": "tlc_or_java",
+            "available": tlc_or_java_ok,
+            "path": tlc_or_java_path,
+            "detected_binary": "tlc" if tlc_bin else ("java" if java_bin else None),
+            "install_hint": None if tlc_or_java_ok else _tool_hint("tlc_or_java", plat),
+        },
+        check_bin("lean"),
+        check_bin("call-cli"),
+        check_bin("orca"),
+    ]
+
+    clis = cli_registry.probe_all_agents(project_dir=project_path)
+    l1_ready = all(t["available"] for t in l1_tools)
+    l2_ready = l1_ready and any(t["available"] for t in l2_tools)
+    l3_ready = l1_ready and any(t["available"] for t in l3_tools)
+
+    install_hints: dict[str, str] = {}
+    for tier_list in (l1_tools, l2_tools, l3_tools):
+        for t in tier_list:
+            if not t["available"] and t.get("install_hint"):
+                install_hints[t["name"]] = t["install_hint"]
+
+    payload: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "version": cli_registry.VERSION,
+        "platform": plat,
+        "project": str(project_path) if project_path is not None else None,
+        "l1_ready": l1_ready,
+        "l2_ready": l2_ready,
+        "l3_ready": l3_ready,
+        "tools": {
+            "L1": l1_tools,
+            "L2": l2_tools,
+            "L3": l3_tools,
+        },
+        "install_hints": install_hints,
+        "clis": clis,
+        "detected_cli_count": sum(1 for c in clis if c["detected"]),
+    }
+
+    verdict = "PASS" if l1_ready else "FAIL"
+    lines = [
+        f"[{verdict}] overlord doctor ({plat}): L1={'ok' if l1_ready else 'missing'} "
+        f"detected_clis={payload['detected_cli_count']}/{len(clis)}"
+    ]
+    for tier_name, tier_list in (("L1", l1_tools), ("L2", l2_tools), ("L3", l3_tools)):
+        statuses = ", ".join(f"{t['name']}={'ok' if t['available'] else 'missing'}" for t in tier_list)
+        lines.append(f"  {tier_name}: {statuses}")
+    detected_names = [c["id"] for c in clis if c["detected"]]
+    lines.append(f"  CLIs detected: {', '.join(detected_names) if detected_names else 'none'}")
+    if install_hints:
+        lines.append("  Install hints (optional unless L1):")
+        for k, hint in install_hints.items():
+            lines.append(f"    {k}: {hint}")
+
+    emit_output(payload, lines, ns.json)
+    return 0 if l1_ready else 1
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 5: init
+# ---------------------------------------------------------------------------
+
+
+VALID_TIERS: tuple[str, ...] = ("L1", "L2", "L3")
+VALID_DOMAINS: tuple[str, ...] = (
+    "software-and-ui",
+    "game-and-simulation",
+    "visual-and-infographics",
+    "writing-and-social",
+    "cad-and-3d-printing",
+)
+
+AGENT_DOC_START = "<!-- overlord-mode:start -->"
+AGENT_DOC_END = "<!-- overlord-mode:end -->"
+
+
+def _resolve_safe_relpath(root_path: Path, rel_str: str, flag_name: str) -> Path:
+    """Resolve rel_str strictly inside root_path, failing closed on traversal or escaping symlinks."""
+    if not rel_str or not rel_str.strip():
+        raise ValidationError(f"{flag_name} cannot be empty")
+    if "\x00" in rel_str:
+        raise ValidationError(f"{flag_name} contains invalid NUL byte")
+
+    win_p = PureWindowsPath(rel_str)
+    posix_p = PurePosixPath(rel_str)
+    if (
+        win_p.drive
+        or win_p.is_absolute()
+        or posix_p.is_absolute()
+        or rel_str.startswith(("/", "\\"))
+    ):
+        raise ValidationError(f"{flag_name} must be a relative path under --root: {rel_str!r}")
+
+    normalized = rel_str.replace("\\", "/")
+    raw_parts = [p for p in normalized.split("/") if p not in ("", ".")]
+    if not raw_parts:
+        raise ValidationError(f"{flag_name} must reference a file path inside --root: {rel_str!r}")
+    if any(p == ".." for p in raw_parts):
+        raise ValidationError(f"{flag_name} must not contain parent traversal ('..'): {rel_str!r}")
+
+    try:
+        root_resolved = root_path.resolve()
+    except OSError as exc:
+        raise ValidationError(f"Cannot resolve --root '{root_path}': {exc}") from exc
+
+    cur = root_path
+    for part in raw_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            try:
+                cur_res = cur.resolve(strict=False)
+            except OSError as exc:
+                raise ValidationError(f"Cannot resolve symlink '{cur}': {exc}") from exc
+            if not cur_res.is_relative_to(root_resolved):
+                raise ValidationError(
+                    f"Path '{cur}' escapes --root '{root_path}' via symlink ('{cur_res}')"
+                )
+
+    try:
+        final_res = cur.resolve(strict=False)
+    except OSError as exc:
+        raise ValidationError(f"Cannot resolve target path '{cur}': {exc}") from exc
+    if not final_res.is_relative_to(root_resolved) or final_res == root_resolved:
+        raise ValidationError(
+            f"Target path '{rel_str}' resolves outside --root '{root_path}' ('{final_res}')"
+        )
+    if cur.exists() and cur.is_dir():
+        raise ValidationError(f"{flag_name} points to an existing directory: {cur}")
+    return cur
+
+
+def _detect_primary_language(root_path: Path) -> str:
+    """Read-only primary language detection for init defaults."""
+    if (root_path / "Cargo.toml").is_file():
+        return "rust"
+    if (root_path / "go.mod").is_file():
+        return "go"
+    if (root_path / "tsconfig.json").is_file():
+        return "typescript"
+    for py_marker in ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt"):
+        if (root_path / py_marker).is_file():
+            return "python"
+    pkg_json = root_path / "package.json"
+    if pkg_json.is_file():
+        try:
+            pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
+            if isinstance(pkg, dict):
+                deps = {}
+                for section in ("dependencies", "devDependencies"):
+                    sec = pkg.get(section)
+                    if isinstance(sec, dict):
+                        deps.update(sec)
+                if "typescript" in deps:
+                    return "typescript"
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
+        return "node"
+
+    # Shallow fallback scan across root, src, scripts, tests
+    ext_counts: dict[str, int] = {"python": 0, "typescript": 0, "node": 0, "rust": 0, "go": 0}
+    scan_dirs = [root_path] + [
+        root_path / sub for sub in ("src", "scripts", "tests", "lib") if (root_path / sub).is_dir()
+    ]
+    for sdir in scan_dirs:
+        try:
+            for child in sorted(sdir.iterdir()):
+                if child.is_symlink() or not child.is_file():
+                    continue
+                ext = child.suffix.lower()
+                if ext == ".py":
+                    ext_counts["python"] += 1
+                elif ext in (".ts", ".tsx"):
+                    ext_counts["typescript"] += 1
+                elif ext in (".js", ".jsx", ".mjs", ".cjs"):
+                    ext_counts["node"] += 1
+                elif ext == ".rs":
+                    ext_counts["rust"] += 1
+                elif ext == ".go":
+                    ext_counts["go"] += 1
+        except OSError:
+            continue
+
+    best_lang = "generic"
+    best_count = 0
+    for lang in ("python", "typescript", "node", "rust", "go"):
+        if ext_counts[lang] > best_count:
+            best_lang = lang
+            best_count = ext_counts[lang]
+    return best_lang
+
+
+def _language_defaults(language: str) -> tuple[list[str], str]:
+    if language == "python":
+        return ["python", "-m", "unittest", "discover", "-s", "tests"], "tests/**/test_*.py"
+    if language == "typescript":
+        return ["npm", "test"], "tests/**/*.test.ts"
+    if language == "node":
+        return ["npm", "test"], "tests/**/*.test.js"
+    if language == "rust":
+        return ["cargo", "test"], "tests/**/*.rs"
+    if language == "go":
+        return ["go", "test", "./..."], "**/*_test.go"
+    return [], "tests/**/*"
+
+
+def _render_overlord_ratchet_workflow(language: str, tests_glob: str, test_cmd: Sequence[str]) -> str:
+    test_step = ""
+    if test_cmd:
+        cmd_str = " ".join(shlex.quote(tok) for tok in test_cmd)
+        test_step = (
+            "      - name: Run project tests\n"
+            f"        run: {cmd_str}\n"
+        )
+    return (
+        "name: Overlord Ratchet Gate\n"
+        "\n"
+        "on:\n"
+        "  pull_request:\n"
+        "\n"
+        "permissions:\n"
+        "  contents: read\n"
+        "\n"
+        "jobs:\n"
+        "  overlord-ratchet:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "      - uses: actions/setup-python@v5\n"
+        "        with:\n"
+        '          python-version: "3.12"\n'
+        f"{test_step}"
+        "      - name: Verify fuzz replay manifest and property-test ratchet (if configured)\n"
+        "        run: |\n"
+        "          if [ -f overlord-artifacts/fuzz-manifest.json ] && [ -f scripts/overlord_check.py ]; then\n"
+        f"            python scripts/overlord_check.py ratchet --manifest overlord-artifacts/fuzz-manifest.json --root . --tests-glob {shlex.quote(tests_glob)} --min-property-tests 1\n"
+        "          fi\n"
+    )
+
+
+_AGENT_DOC_TEMPLATE = (
+    AGENT_DOC_START
+    + "\n## Overlord Mode Engineering Gates\n"
+    + "- Read .overlord.json for this repo's default tier ({tier}), language commands, and {domain} taste card.\n"
+    + "- Follow overlord-mode SKILL.md progressive disclosure: load one host adapter and one domain taste card on demand.\n"
+    + "- Run overlord_check.py (fuzz, ratchet, snapshot, subtract, doctor) to verify stateful and high-risk changes.\n"
+    + AGENT_DOC_END
+)
+
+
+def _render_agent_doc_block(tier: str, domain: str) -> str:
+    return _AGENT_DOC_TEMPLATE.replace("{tier}", tier).replace("{domain}", domain)
+
+
+def _find_agent_doc_span(text: str, path: Path) -> tuple[int, int] | None:
+    """Locate a single valid <!-- overlord-mode:start --> ... <!-- overlord-mode:end --> span."""
+    starts: list[int] = []
+    pos = 0
+    while True:
+        idx = text.find(AGENT_DOC_START, pos)
+        if idx == -1:
+            break
+        starts.append(idx)
+        pos = idx + len(AGENT_DOC_START)
+
+    ends: list[int] = []
+    pos = 0
+    while True:
+        idx = text.find(AGENT_DOC_END, pos)
+        if idx == -1:
+            break
+        ends.append(idx)
+        pos = idx + len(AGENT_DOC_END)
+
+    if len(starts) == 0 and len(ends) == 0:
+        return None
+    if len(starts) != 1 or len(ends) != 1:
+        raise ValidationError(
+            f"Malformed overlord-mode anchor markers in '{path}': "
+            f"found {len(starts)} start marker(s) and {len(ends)} end marker(s)"
+        )
+    if ends[0] < starts[0]:
+        raise ValidationError(
+            f"Malformed overlord-mode anchor markers in '{path}': end marker appears before start marker"
+        )
+    return starts[0], ends[0] + len(AGENT_DOC_END)
+
+
+def _apply_remove_agent_doc_span(text: str, start_idx: int, end_idx: int) -> str:
+    before = text[:start_idx]
+    after = text[end_idx:]
+    before_trimmed = before.rstrip("\r\n")
+    after_trimmed = after.lstrip("\r\n")
+    if not before_trimmed and not after_trimmed:
+        return ""
+    if not before_trimmed:
+        return after_trimmed.rstrip("\r\n") + "\n"
+    if not after_trimmed:
+        return before_trimmed + "\n"
+    return before_trimmed + "\n\n" + after_trimmed.rstrip("\r\n") + "\n"
+
+
+def handle_init(raw_args: Sequence[str]) -> int:
+    parser = _FailClosedParser(
+        prog="overlord_check.py init",
+        description="Initialize .overlord.json, .gitignore, optional CI workflow, and agent doc block.",
+    )
+    parser.add_argument("--root", required=True, type=str, help="Target repository root directory.")
+    parser.add_argument("--tier", type=str, default="L2", help="Default intensity tier: L1, L2, or L3.")
+    parser.add_argument(
+        "--domain",
+        type=str,
+        default=None,
+        help="Optional domain taste card ID (default: software-and-ui).",
+    )
+    parser.add_argument(
+        "--with-ci",
+        action="store_true",
+        help="Generate .github/workflows/overlord-ratchet.yml.",
+    )
+    parser.add_argument(
+        "--inject-agent-doc",
+        type=str,
+        default=None,
+        help="Relative path under --root to inject/update anchored overlord-mode instructions.",
+    )
+    parser.add_argument(
+        "--remove-agent-doc",
+        type=str,
+        default=None,
+        help="Relative path under --root to cleanly strip anchored overlord-mode instructions.",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Preview planned actions with zero writes.")
+    parser.add_argument("--force", action="store_true", help="Overwrite differing .overlord.json or CI workflow.")
+    parser.add_argument("--json", action="store_true", help="Emit pure JSON output only.")
+
+    ns = parser.parse_args(list(raw_args))
+
+    root_path = Path(ns.root)
+    if not root_path.exists() or not root_path.is_dir():
+        raise ValidationError(f"--root must be an existing directory: {root_path}")
+    if ns.tier not in VALID_TIERS:
+        raise ValidationError(f"--tier must be one of {VALID_TIERS}, got {ns.tier!r}")
+    if ns.domain is not None and ns.domain not in VALID_DOMAINS:
+        raise ValidationError(f"--domain must be one of {VALID_DOMAINS}, got {ns.domain!r}")
+    if ns.inject_agent_doc is not None and ns.remove_agent_doc is not None:
+        raise ValidationError("--inject-agent-doc and --remove-agent-doc are mutually exclusive")
+
+    language = _detect_primary_language(root_path)
+    domain_name = ns.domain or "software-and-ui"
+    taste_card = f"references/taste-primitives/{domain_name}.md"
+    test_cmd, tests_glob = _language_defaults(language)
+
+    config_payload: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "default_tier": ns.tier,
+        "language": language,
+        "domain": domain_name,
+        "taste_card": taste_card,
+        "test_cmd": test_cmd,
+        "tests_glob": tests_glob,
+        "fuzz": {
+            "seeds": 100,
+            "jobs": 4,
+            "timeout_sec": 10.0,
+            "manifest": "overlord-artifacts/fuzz-manifest.json",
+        },
+        "subtract": {
+            "max_regression_pct": 5.0,
+            "min_reduction_pct": 0.0,
+            "runs": 5,
+        },
+    }
+    config_text = json.dumps(config_payload, indent=2, ensure_ascii=False) + "\n"
+
+    # Plan all writes and fail closed BEFORE mutating any file
+    planned_ops: list[dict[str, Any]] = []
+
+    # 1. .overlord.json
+    cfg_path = _resolve_safe_relpath(root_path, ".overlord.json", ".overlord.json")
+    if not cfg_path.exists():
+        planned_ops.append({"relpath": ".overlord.json", "path": cfg_path, "action": "create", "content": config_text})
+    else:
+        try:
+            existing_cfg_raw = cfg_path.read_text(encoding="utf-8")
+            existing_cfg_obj = json.loads(existing_cfg_raw, parse_constant=_reject_json_constant)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValidationError):
+            existing_cfg_obj = None
+        if existing_cfg_obj == config_payload:
+            planned_ops.append({"relpath": ".overlord.json", "path": cfg_path, "action": "unchanged", "content": None})
+        elif ns.force:
+            planned_ops.append({"relpath": ".overlord.json", "path": cfg_path, "action": "update", "content": config_text})
+        else:
+            raise ValidationError(
+                f"Existing '{cfg_path}' differs from generated config. Pass --force to overwrite."
+            )
+
+    # 2. .gitignore
+    gi_path = _resolve_safe_relpath(root_path, ".gitignore", ".gitignore")
+    ignore_entry = "overlord-artifacts/"
+    if not gi_path.exists():
+        planned_ops.append(
+            {"relpath": ".gitignore", "path": gi_path, "action": "create", "content": f"{ignore_entry}\n"}
+        )
+    else:
+        try:
+            gi_existing = gi_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ValidationError(f"Unable to read '{gi_path}': {exc}") from exc
+        gi_lines = [ln.strip() for ln in gi_existing.splitlines()]
+        if ignore_entry in gi_lines:
+            planned_ops.append({"relpath": ".gitignore", "path": gi_path, "action": "unchanged", "content": None})
+        else:
+            if gi_existing == "":
+                gi_new = f"{ignore_entry}\n"
+            elif gi_existing.endswith("\n"):
+                gi_new = f"{gi_existing}{ignore_entry}\n"
+            else:
+                gi_new = f"{gi_existing}\n{ignore_entry}\n"
+            planned_ops.append({"relpath": ".gitignore", "path": gi_path, "action": "update", "content": gi_new})
+
+    # 3. Optional --with-ci
+    if ns.with_ci:
+        ci_rel = ".github/workflows/overlord-ratchet.yml"
+        ci_path = _resolve_safe_relpath(root_path, ci_rel, "--with-ci")
+        ci_content = _render_overlord_ratchet_workflow(language, tests_glob, test_cmd)
+        if not ci_path.exists():
+            planned_ops.append({"relpath": ci_rel, "path": ci_path, "action": "create", "content": ci_content})
+        else:
+            try:
+                ci_existing = ci_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise ValidationError(f"Unable to read '{ci_path}': {exc}") from exc
+            if ci_existing == ci_content:
+                planned_ops.append({"relpath": ci_rel, "path": ci_path, "action": "unchanged", "content": None})
+            elif ns.force:
+                planned_ops.append({"relpath": ci_rel, "path": ci_path, "action": "update", "content": ci_content})
+            else:
+                raise ValidationError(
+                    f"Existing '{ci_path}' differs from generated workflow. Pass --force to overwrite."
+                )
+
+    # 4. Optional --inject-agent-doc / --remove-agent-doc
+    if ns.inject_agent_doc is not None:
+        doc_path = _resolve_safe_relpath(root_path, ns.inject_agent_doc, "--inject-agent-doc")
+        block = _render_agent_doc_block(ns.tier, domain_name)
+        if not doc_path.exists():
+            planned_ops.append(
+                {
+                    "relpath": ns.inject_agent_doc,
+                    "path": doc_path,
+                    "action": "create",
+                    "content": block + "\n",
+                }
+            )
+        else:
+            try:
+                doc_existing = doc_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise ValidationError(f"Unable to read '{doc_path}': {exc}") from exc
+            span = _find_agent_doc_span(doc_existing, doc_path)
+            if span is None:
+                if doc_existing.strip() == "":
+                    doc_new = block + "\n"
+                else:
+                    doc_new = doc_existing.rstrip("\r\n") + "\n\n" + block + "\n"
+                planned_ops.append(
+                    {"relpath": ns.inject_agent_doc, "path": doc_path, "action": "update", "content": doc_new}
+                )
+            else:
+                s_idx, e_idx = span
+                doc_new = doc_existing[:s_idx] + block + doc_existing[e_idx:]
+                if doc_new == doc_existing:
+                    planned_ops.append(
+                        {"relpath": ns.inject_agent_doc, "path": doc_path, "action": "unchanged", "content": None}
+                    )
+                else:
+                    planned_ops.append(
+                        {"relpath": ns.inject_agent_doc, "path": doc_path, "action": "update", "content": doc_new}
+                    )
+
+    if ns.remove_agent_doc is not None:
+        doc_path = _resolve_safe_relpath(root_path, ns.remove_agent_doc, "--remove-agent-doc")
+        if not doc_path.exists():
+            planned_ops.append(
+                {"relpath": ns.remove_agent_doc, "path": doc_path, "action": "unchanged", "content": None}
+            )
+        else:
+            try:
+                doc_existing = doc_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise ValidationError(f"Unable to read '{doc_path}': {exc}") from exc
+            span = _find_agent_doc_span(doc_existing, doc_path)
+            if span is None:
+                planned_ops.append(
+                    {"relpath": ns.remove_agent_doc, "path": doc_path, "action": "unchanged", "content": None}
+                )
+            else:
+                doc_new = _apply_remove_agent_doc_span(doc_existing, span[0], span[1])
+                planned_ops.append(
+                    {"relpath": ns.remove_agent_doc, "path": doc_path, "action": "remove", "content": doc_new}
+                )
+
+    # Apply atomic writes unless --dry-run
+    if not ns.dry_run:
+        for op in planned_ops:
+            if op["action"] in ("create", "update", "remove") and op["content"] is not None:
+                atomic_write_text(op["path"], op["content"])
+
+    actions_summary = [
+        {"path": str(op["path"]), "relpath": op["relpath"], "action": op["action"]}
+        for op in planned_ops
+    ]
+    payload: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "root": str(root_path),
+        "dry_run": bool(ns.dry_run),
+        "language": language,
+        "default_tier": ns.tier,
+        "domain": domain_name,
+        "taste_card": taste_card,
+        "actions": actions_summary,
+    }
+    tag = "DRY-RUN" if ns.dry_run else "PASS"
+    lines = [
+        f"[{tag}] overlord init: language={language} tier={ns.tier} domain={domain_name}"
+    ]
+    for act in actions_summary:
+        lines.append(f"  {act['action']:9s} {act['relpath']}")
+
+    emit_output(payload, lines, ns.json)
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -1579,12 +2346,12 @@ def build_top_parser() -> argparse.ArgumentParser:
         prog="overlord_check.py",
         description=(
             "Deterministic verification CLI for overlord-mode "
-            "(fuzz, snapshot, subtract, ratchet)."
+            "(fuzz, snapshot, subtract, ratchet, doctor, init)."
         ),
     )
     parser.add_argument(
         "subcommand",
-        choices=("fuzz", "snapshot", "subtract", "ratchet"),
+        choices=("fuzz", "snapshot", "subtract", "ratchet", "doctor", "init"),
         help="Verification gate subcommand to execute.",
     )
     return parser
@@ -1608,8 +2375,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return handle_subtract(rest)
         if sub == "ratchet":
             return handle_ratchet(rest)
+        if sub == "doctor":
+            return handle_doctor(rest)
+        if sub == "init":
+            return handle_init(rest)
         raise ValidationError(
-            f"Unknown subcommand '{sub}'. Expected one of: fuzz, snapshot, subtract, ratchet"
+            f"Unknown subcommand '{sub}'. Expected one of: fuzz, snapshot, subtract, ratchet, doctor, init"
         )
     except ValidationError as exc:
         print(f"error: {exc}", file=sys.stderr)

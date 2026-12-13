@@ -1,0 +1,179 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit test suite
+        run: python -m unittest discover -s tests -v
+
+      - name: Run quickstart demo unit & property tests
+        run: python -m unittest discover -s examples/quickstart-demo -v
+
+      - name: Verify read-only doctor check
+        run: python scripts/overlord_check.py doctor --project . --json
+
+      - name: Verify dry-run init scaffolding
+        run: python scripts/overlord_check.py init --root . --dry-run --with-ci --json
+
+      - name: Run 10-second quickstart-demo end-to-end gate cycle
+        shell: python
+        run: |
+          import json
+          import pathlib
+          import subprocess
+          import sys
+          import tempfile
+
+          py = sys.executable
+          with tempfile.TemporaryDirectory() as tmp:
+              tdir = pathlib.Path(tmp)
+              manifest = tdir / "demo-fuzz.json"
+              before_snap = tdir / "before.json"
+              after_snap = tdir / "after.json"
+
+              r1 = subprocess.run(
+                  [
+                      py,
+                      "scripts/overlord_check.py",
+                      "fuzz",
+                      "--seeds",
+                      "20",
+                      "--manifest",
+                      str(manifest),
+                      "--json",
+                      "--",
+                      py,
+                      "examples/quickstart-demo/sim_driver.py",
+                      "--buggy",
+                      "--seed",
+                      "{seed}",
+                  ],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              assert r1.returncode == 1, f"Expected exit 1 on buggy fuzz, got {r1.returncode}: {r1.stderr}"
+              d1 = json.loads(manifest.read_text(encoding="utf-8"))
+              assert len(d1["failures"]) > 0, "Expected non-empty failures on buggy fuzz"
+
+              r2 = subprocess.run(
+                  [
+                      py,
+                      "scripts/overlord_check.py",
+                      "fuzz",
+                      "--replay",
+                      str(manifest),
+                      "--manifest",
+                      str(manifest),
+                      "--json",
+                      "--",
+                      py,
+                      "examples/quickstart-demo/sim_driver.py",
+                      "--seed",
+                      "{seed}",
+                  ],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              assert r2.returncode == 0, f"Expected exit 0 on fixed replay, got {r2.returncode}: {r2.stderr}"
+              d2 = json.loads(manifest.read_text(encoding="utf-8"))
+              assert d2["failures"] == [], f"Expected 0 remaining failures, got {d2['failures']}"
+              assert len(d2["resolved_seeds"]) == len(d1["failures"]), "All failing seeds must move to resolved_seeds"
+
+              r3 = subprocess.run(
+                  [
+                      py,
+                      "scripts/overlord_check.py",
+                      "ratchet",
+                      "--manifest",
+                      str(manifest),
+                      "--root",
+                      "examples/quickstart-demo",
+                      "--tests-glob",
+                      "test_*.py",
+                      "--min-property-tests",
+                      "1",
+                      "--json",
+                      "--verify-cmd",
+                      py,
+                      "examples/quickstart-demo/sim_driver.py",
+                      "--seed",
+                      "{seed}",
+                  ],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              assert r3.returncode == 0, f"Expected exit 0 on ratchet, got {r3.returncode}: {r3.stderr}"
+
+              for snap in (before_snap, after_snap):
+                  rs = subprocess.run(
+                      [
+                          py,
+                          "scripts/overlord_check.py",
+                          "snapshot",
+                          "--root",
+                          "examples/quickstart-demo",
+                          "--out",
+                          str(snap),
+                          "--no-tokei",
+                          "--json",
+                      ],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  )
+                  assert rs.returncode == 0, f"Snapshot failed: {rs.stderr}"
+
+              r4 = subprocess.run(
+                  [
+                      py,
+                      "scripts/overlord_check.py",
+                      "subtract",
+                      "--before",
+                      str(before_snap),
+                      "--after",
+                      str(after_snap),
+                      "--json",
+                      "--",
+                      py,
+                      "-m",
+                      "unittest",
+                      "discover",
+                      "-s",
+                      "examples/quickstart-demo",
+                  ],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              assert r4.returncode == 0, f"Expected exit 0 on subtract, got {r4.returncode}: {r4.stderr}"
+              print("Quickstart demo end-to-end cycle passed.")

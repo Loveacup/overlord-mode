@@ -77,6 +77,10 @@ Structure every candidate dispatch, self-execution spec, or review packet into f
 Pure Python 3.10+ stdlib gatekeeper (`shell=False`, process-group timeout cleanup, atomic JSON receipts, fail-closed exit `2` on invalid inputs):
 
 ```sh
+# 0. Check L1/L2/L3 tool & CLI readiness (read-only) or scaffold project config
+python3 scripts/overlord_check.py doctor --project . --json
+python3 scripts/overlord_check.py init --root . --tier L2 --domain software-and-ui --dry-run
+
 # 1. Run 0-Token deterministic seed sweep and record failures
 python3 scripts/overlord_check.py fuzz --seeds 200 --jobs 8 --timeout 5 \
   --manifest <fuzz-manifest.json> -- python3 <sim-harness.py> --seed {seed}
@@ -102,10 +106,15 @@ python3 scripts/overlord_check.py subtract --before <before-snap.json> \
 
 To protect context window focus, load **at most one** host adapter and **at most one** domain taste card per task:
 
+### Onboarding & Setup (Load ONLY When Configuring)
+| Intent | Playbook File | When to Load |
+| :--- | :--- | :--- |
+| Interactive Setup, Readiness Check & Onboarding | `setup/GUIDED-SETUP.md` | User asks to install, configure, initialize project settings, or run `doctor` for `overlord-mode` |
+
 ### Host Execution Adapters (Load ONLY ONE)
 | Active Environment | Adapter File | When to Load |
 | :--- | :--- | :--- |
-| Standalone CLI (`agy`, `pi`, `kiro`, `omp`, `codex`, `claude`, `cursor`, `hermes`) | `adapters/standalone-cli.md` | Local Git worktrees, native subagents/swarms, clean-session cold audits, zero-pollution tooling |
+| Standalone CLI (`dsh`, `claude-code`, `codex`, `cursor`, `antigravity`, `gemini-cli`, `opencode`, `pi`, `omp`, `kiro`, `hermes`, `github-copilot`, `windsurf`, `cline`, `roo`, `goose`, `kimi-code`, `qwen-code`) | `adapters/standalone-cli.md` | Local Git worktrees, native subagents/swarms, clean-session cold audits, zero-pollution tooling |
 | Hermes / Cross-CLI Fleet (`call-cli` v2 / `@botiverse/oar`) | `adapters/hermes-call-cli.md` | Heterogeneous multi-vendor `Arena` worktrees, `cast review`, `watch`/`steer`/`intervene`, Orca anti-nesting rules |
 | Orca Multi-Bot & Worker Runtime (`orca orchestration`) | `adapters/orca-bots.md` | `Coordinator` / `Engineering Lead` / `Read-only Heterogeneous Reviewer` flows, `worker-start`, paired-host CPU fuzzing |
 
