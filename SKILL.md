@@ -22,6 +22,11 @@ description: >-
 
 ## 1. Intensity Tiers (`L1` / `L2` / `L3`)
 
+**At every tier**, keep caller interfaces stable. Each module defines defaults for its models, other dependencies, environment and policies. Expose only the parameters that vary, without adding a configuration layer.
+
+- **Decision calls**, including lightweight classification, default to a model group with dynamic membership. Never pin members or call them directly and automatically. Use explicit adapters only where standalone deployments require them. Preserve response provenance, per-field probabilities, safety thresholds, timeout handling and tenant isolation. If access is denied or the service is manually disabled, stop immediately and report it.
+- **Other LLM calls** inherit the main agent’s model unless the user selects another. Keep overrides local to the module. Fall back to the main agent only when available and permitted. Without a host, require an explicit model.
+
 | Tier | Mode | Scope & Trigger | Mandatory Adversarial Gates |
 | :--- | :--- | :--- | :--- |
 | **`L1`** | **Default / Lean** | Routine features, localized fixes, low-blast-radius edits | Single-path implementation; real process boot, live execution, and read-back empirical proof; zero ceremony, zero speculative abstractions, zero unrequested wrappers. |
